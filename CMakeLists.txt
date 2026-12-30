@@ -1931,6 +1931,9 @@ if(Python3_Interpreter_FOUND)
     target_include_directories(mistral5_prefill_policy_test PRIVATE src include)
     target_link_libraries(mistral5_prefill_policy_test PRIVATE warnings)
     basalt_cpu_test(NAME mistral5_prefill_policy_test COMMAND mistral5_prefill_policy_test)
+    add_executable(gfx12_quick2_test tests/kernels/gfx12_quick2_test.cpp)
+    target_link_libraries(gfx12_quick2_test PRIVATE warnings)
+    basalt_cpu_test(NAME gfx12_quick2_test COMMAND gfx12_quick2_test)
   endif()
   # the flag tests start the executable, which cannot start on the hosted Windows runner (no cuBLAS runtime DLL,
   # as for version_flag_test); the Linux run covers the flags for every platform

@@ -26,7 +26,25 @@ constexpr int kThreads = 128;
 constexpr int kStepRowsFrom = 256;   // rows from which stream_step runs a block a row
 constexpr int kPer = 6;        // values a thread at most: rows of up to kSplit * kThreads * kPer = 6,144
 
-__device__ __forceinline__ float sigmoidf(float x) { return 1.0f / (1.0f + expf(-x)); }
+__device__ __forceinline__ float sigmoidf(float x) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN__)
+    // Scaled v_rcp avoids multi-op v_div_scale/v_div_fmas/v_div_fixup while keeping v_rcp out of
+    // denormals (bit-exact across all 65,536 BF16 inputs; <=1 ULP in FP32).
+    return __builtin_amdgcn_rcpf((1.0f + __expf(-x)) * 0x1p-64f) * 0x1p-64f;
+#else
+    return 1.0f / (1.0f + expf(-x));
+#endif
+}
+
+__device__ __forceinline__ void stream_lds_barrier() {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN__)
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+    __builtin_amdgcn_s_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+#else
+    __syncthreads();
+#endif
+}
 
 struct StepArgs {
     float* streams;
@@ -208,13 +226,13 @@ __global__ void __launch_bounds__(kSplit * kThreads) step_rows_kernel(const Step
         ss[1] += __shfl_xor_sync(0xffffffffu, ss[1], o2);
     }
     if ((tt & 31) == 0) part[sl][tt >> 5] = make_float2(ss[0], ss[1]);
-    __syncthreads();
+    stream_lds_barrier();
     if (tt == 0) {
         float2 t = make_float2(0.f, 0.f);
         for (int w = 0; w < kThreads / 32; ++w) t.x += part[sl][w].x, t.y += part[sl][w].y;
         slice_sum[sl] = t;
     }
-    __syncthreads();
+    stream_lds_barrier();
     float2 tot = make_float2(0.f, 0.f);
     for (int b = 0; b < kSplit; ++b) tot.x += slice_sum[b].x, tot.y += slice_sum[b].y;
     const float inv[2] = {1.0f / sqrtf(tot.x / (float) W + a.eps), 1.0f / sqrtf(tot.y / (float) W + a.eps)};

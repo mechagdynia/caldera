@@ -27,6 +27,14 @@ using cv8u = const __attribute__((address_space(4), aligned(4))) v8u;
 using cu32 = const __attribute__((address_space(4))) uint32_t;
 using gu32 = const __attribute__((address_space(1))) uint32_t;
 
+__device__ __forceinline__ uint32_t ld_w_u32(gu32* p) {
+#if defined(__GFX12__)
+    return __builtin_nontemporal_load(p);
+#else
+    return *p;
+#endif
+}
+
 __device__ __forceinline__ uint32_t nonzero_bytes(uint32_t v) {   // bit i: byte i is not zero (codes 0..127)
     v = (v + 0x7f7f7f7fu) & 0x80808080u;
     return (((v >> 7) * 0x01020408u) >> 24) & 15u;
@@ -66,7 +74,7 @@ __device__ __forceinline__ void entries(const uint8_t* w, const uint8_t* hq, int
         }
         if (mask == 0) continue;
         gu32* const cell = base + (size_t) b * (kColCell / 4);
-        const uint32_t s0 = cell[0], s1 = cell[16];
+        const uint32_t s0 = ld_w_u32(cell), s1 = ld_w_u32(cell + 16);
         int sum[NC][4] = {};
 #pragma unroll 1
         while (mask != 0) {
@@ -77,7 +85,7 @@ __device__ __forceinline__ void entries(const uint8_t* w, const uint8_t* hq, int
                 const bool on = mask != 0;
                 const int c = on ? (__ffs(mask) - 1) : first;
                 mask &= mask - (on ? 1u : 0u);
-                x[k >> 2][k & 3] = cell[32 + 16 * c];
+                x[k >> 2][k & 3] = ld_w_u32(cell + 32 + 16 * c);
 #pragma unroll
                 for (int t = 0; t < NC; ++t)
                     code[t][k >> 2] |= (on ? (q[t][c >> 2] >> (8 * (c & 3))) & 255u : 0u) << (8 * (k & 3));

@@ -97,12 +97,26 @@ bool is_gfx103x_device() {
 
 #if defined(__HIPCC__)
 __device__ __forceinline__ uint4 ld_cs_u4(const void* p) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX12__)
+    using v4u32 = unsigned int __attribute__((ext_vector_type(4)));
+    const v4u32 v = __builtin_nontemporal_load(reinterpret_cast<const v4u32*>(p));
+    return make_uint4(v.x, v.y, v.z, v.w);
+#elif defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN__)
+    const uint32_t* q = reinterpret_cast<const uint32_t*>(p);
+    return make_uint4(__builtin_nontemporal_load(q + 0), __builtin_nontemporal_load(q + 1),
+                      __builtin_nontemporal_load(q + 2), __builtin_nontemporal_load(q + 3));
+#else
     return *reinterpret_cast<const uint4*>(p);
+#endif
 }
 
 template <int WPB>
 __device__ __forceinline__ uint32_t ld_mx_u32(const void* p) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX12__)
+    return __builtin_nontemporal_load(reinterpret_cast<const uint32_t*>(p));
+#else
     return __ldg(reinterpret_cast<const uint32_t*>(p));
+#endif
 }
 #elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 __device__ __forceinline__ uint4 ld_cs_u4(const void* p) {

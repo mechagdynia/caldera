@@ -38,21 +38,26 @@ __device__ __forceinline__ float warp_sum(float v) {
 }
 
 // The block's sum of v (every thread gets it), in a fixed order.
+__device__ __forceinline__ void ops_lds_barrier() {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN__)
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+    __builtin_amdgcn_s_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+#else
+    __syncthreads();
+#endif
+}
+
 __device__ float block_sum(float v) {
     __shared__ float part[kThreads / 32];
-    __shared__ float total;
     v = warp_sum(v);
     if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = v;
-    __syncthreads();
-    if (threadIdx.x == 0) {
-        float s = 0.f;
-        for (int i = 0; i < kThreads / 32; ++i) s += part[i];
-        total = s;
-    }
-    __syncthreads();
-    const float r = total;
-    __syncthreads();
-    return r;
+    ops_lds_barrier();
+    float s = 0.f;
+#pragma unroll
+    for (int i = 0; i < kThreads / 32; ++i) s += part[i];
+    ops_lds_barrier();
+    return s;
 }
 
 __device__ __forceinline__ float softplusf(float x) { return x > 20.0f ? x : log1pf(expf(x)); }
