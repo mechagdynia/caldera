@@ -27,7 +27,10 @@ function sbChart(a, lo, hi, accent, limit) {
     + `</svg></div>`;
 }
 /* ---- session figures ---- */
-const uptime = () => num(M?.started) && M.started > 0 ? dur(Date.now() - M.started * 1000) : "-";
+const uptime = () => {
+  const since = num(M?.started) && M.started > 0 ? M.started : (num(M?.totals?.since) && M.totals.since > 0 ? M.totals.since : 0);
+  return since > 0 ? dur(Date.now() - since * 1000) : "-";
+};
 function drawTotals(t) {
   const n = t && num(t.requests) ? t : null;
   const cost = n && num(n.cost_usd) && n.cost_usd > 0 ? `<b>${usd(n.cost_usd)}</b> · ` : "";

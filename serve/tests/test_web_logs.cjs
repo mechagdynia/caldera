@@ -154,4 +154,26 @@ assert.equal(restrictedCtx.restrictedTab, "logs");
   assert.equal(singleCtx.singleModelOk, true);
 }
 
+// uptime() prefers M.started and falls back to M.totals.since when M.started is absent.
+{
+  const upCtx = { ...ctx };
+  vm.runInNewContext(page() + `
+    const realNow = Date.now;
+    Date.now = () => 1_700_000_000_000;
+    try {
+      const nowSec = 1_700_000_000;
+      M = { totals: { since: nowSec - 120 } };
+      globalThis.upFallback = uptime();
+      M = { started: nowSec - 60, totals: { since: nowSec - 3600 } };
+      globalThis.upStarted = uptime();
+      M = { totals: { since: 0 } };
+      globalThis.upNone = uptime();
+    } finally {
+      Date.now = realNow;
+    }`, upCtx);
+  assert.equal(upCtx.upFallback, "2 min");
+  assert.equal(upCtx.upStarted, "1 min");
+  assert.equal(upCtx.upNone, "-");
+}
+
 console.log("Log SSE parser and web log handler: passed");
