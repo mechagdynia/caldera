@@ -460,6 +460,65 @@ void test_idx_topk_mixed_depth(cudaStream_t st) {
     }
 }
 
+// Exact bit-for-bit parity between filtered idx_scores_topk_filtered and dense idx_scores + idx_topk.
+void test_idx_scores_topk_filtered(cudaStream_t st) {
+    constexpr int kTop = 2048, kH = 4, kD = kIdxDim;
+    const struct {
+        const char* label;
+        int rows;
+        int64_t max_keys;
+    } cases[] = {
+        {"decode_r4_32k", 4, 32768},
+        {"decode_r4_64k", 4, 65536},
+        {"wide_r32_32k", 32, 32768},
+        {"wide_r32_64k", 32, 65536},
+    };
+    std::mt19937 rng(777);
+    std::normal_distribution<float> nd(0.f, 0.5f);
+    for (const auto& tc : cases) {
+        std::vector<float> h_qf((size_t) tc.rows * kH * kD), h_qw((size_t) tc.rows * kH);
+        for (float& x : h_qf) x = nd(rng);
+        for (float& x : h_qw) x = std::fabs(nd(rng)) + 0.1f;
+        std::vector<int32_t> h_pos((size_t) tc.rows);
+        for (int r = 0; r < tc.rows; ++r) h_pos[(size_t) r] = (int32_t) (tc.max_keys - tc.rows + r);
+        std::vector<uint8_t> h_idx((size_t) tc.max_keys * kIdxRowBytes);
+        for (int64_t k = 0; k < tc.max_keys; ++k) {
+            uint8_t* row = h_idx.data() + (size_t) k * kIdxRowBytes;
+            for (int d = 0; d < kD; ++d) row[d] = (uint8_t) (rng() & 0x7Fu);
+            const float sc = 0.01f + (float) (rng() % 100) * 0.001f;
+            std::memcpy(row + kD, &sc, 4);
+        }
+        SdsaCache c{};
+        c.idx = dev(h_idx);
+        float* d_qf = dev(h_qf);
+        float* d_qw = dev(h_qw);
+        int32_t* d_pos = dev(h_pos);
+        const int64_t score_cap = std::max<int64_t>((int64_t) tc.rows * tc.max_keys, (int64_t) 1 << 23);
+        float* d_sc = zeros<float>((size_t) score_cap);
+        int32_t* d_sel_dense = zeros<int32_t>((size_t) tc.rows * kTop);
+        int32_t* d_sel_filt = zeros<int32_t>((size_t) tc.rows * kTop);
+        void* d_top_scr = zeros<uint8_t>(std::max<size_t>(idx_topk_scratch_bytes(tc.rows, kTop, tc.max_keys), 256));
+
+        idx_scores(d_qf, d_qw, d_pos, tc.rows, kH, kTop, c, tc.max_keys, d_sc, tc.max_keys, st);
+        idx_topk(d_sc, tc.max_keys, d_pos, tc.rows, kTop, tc.max_keys, d_sel_dense, d_top_scr, st);
+        ck(cudaStreamSynchronize(st), "dense");
+        const auto ref = host(d_sel_dense, (size_t) tc.rows * kTop);
+
+        const bool ran = idx_scores_topk_filtered(d_qf, d_qw, d_pos, tc.rows, kH, kTop, c, tc.max_keys, d_sc,
+                                                  score_cap, d_sel_filt, st);
+        if (ran) {
+            ck(cudaStreamSynchronize(st), "filtered");
+            const auto got = host(d_sel_filt, (size_t) tc.rows * kTop);
+            char msg[128];
+            std::snprintf(msg, sizeof(msg), "idx_scores_topk_filtered bit-exact (%s)", tc.label);
+            expect(std::memcmp(got.data(), ref.data(), ref.size() * sizeof(int32_t)) == 0, msg);
+        }
+        for (void* p : {(void*) c.idx, (void*) d_qf, (void*) d_qw, (void*) d_pos, (void*) d_sc,
+                        (void*) d_sel_dense, (void*) d_sel_filt, d_top_scr})
+            cudaFree(p);
+    }
+}
+
 // The select over deep score rows (the chunk and merge launches together), scores as a score call leaves them.
 void bench_idx_topk_depth(cudaStream_t st) {
     constexpr int kTop = 2048, kMaxRows = 4;
@@ -781,6 +840,7 @@ int main(int argc, char** argv) {
     test_idx_scores_depth(st, do_bench);
     test_idx_topk_parity(st);
     test_idx_topk_mixed_depth(st);
+    test_idx_scores_topk_filtered(st);
     test_attend_and_q8_parity(st);
     if (do_bench) {
         run_microbenches(st);

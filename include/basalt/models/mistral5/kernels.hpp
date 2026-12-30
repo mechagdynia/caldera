@@ -270,6 +270,13 @@ void idx_scores(const float* qf, const float* qw, const int32_t* pos, int rows, 
 /// is selected in two stages over several blocks, with the same result as one block.
 void idx_topk(const float* scores, int64_t ld, const int32_t* pos, int rows, int top_k, int64_t max_keys, int32_t* sel,
               void* scratch, void* stream);
+/// Sampled-threshold filtered indexer selection (HIP wave32): scores a causally-valid sample to obtain an exact
+/// lower bound lb[r], sweeps keys emitting only order_key >= lb[r] into disjoint per-split lanes inside `score_scratch`,
+/// and runs exact 32-bit radix top-k (bit-identical to idx_scores + idx_topk). Returns true if selection completed
+/// without overflow; false -> caller runs dense idx_scores + idx_topk.
+bool idx_scores_topk_filtered(const float* qf, const float* qw, const int32_t* pos, int rows, int heads, int top_k,
+                              const SdsaCache& c, int64_t max_keys, float* score_scratch, int64_t score_cap,
+                              int32_t* sel, void* stream);
 /// Bytes of scratch for idx_topk with at most `rows` rows and `max_keys` keys: the candidates of a long row split over blocks.
 size_t idx_topk_scratch_bytes(int rows, int top_k, int64_t max_keys);
 /// Bytes of attention scratch for `rows` rows attending to at most top_k of at most `max_keys` keys.

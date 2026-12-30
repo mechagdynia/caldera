@@ -200,9 +200,12 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
         const int pass = (int) std::max<int64_t>(1, std::min<int64_t>(w.pass, w.score_cap / std::max<int64_t>(kb, 1)));
         for (int r0 = row0; r0 < row0 + nrows; r0 += pass) {   // the scores' scratch holds a pass
             const int n = std::min(pass, row0 + nrows - r0);
-            idx_scores(w.qf + (size_t) r0 * H * g_.idx_dim, w.qw + (size_t) r0 * H, pos + r0, n, H, g_.top_k, sc, kb, w.scores,
-                       kb, stream_);
-            idx_topk(w.scores, kb, pos + r0, n, g_.top_k, kb, w.sel, w.top_scr, stream_);
+            if (!idx_scores_topk_filtered(w.qf + (size_t) r0 * H * g_.idx_dim, w.qw + (size_t) r0 * H, pos + r0, n, H,
+                                          g_.top_k, sc, kb, w.scores, w.score_cap, w.sel, stream_)) {
+                idx_scores(w.qf + (size_t) r0 * H * g_.idx_dim, w.qw + (size_t) r0 * H, pos + r0, n, H, g_.top_k, sc, kb,
+                           w.scores, kb, stream_);
+                idx_topk(w.scores, kb, pos + r0, n, g_.top_k, kb, w.sel, w.top_scr, stream_);
+            }
             if (use_q8)
                 sdsa_attend_q8_1(w.proj + (size_t) r0 * ld, ld, pos + r0, w.sel, n, g_.n_head, g_.top_k, scale, sc, kb,
                                  w.attn_scr, static_cast<uint8_t*>(w.xq) + (size_t) r0 * q8_row_bytes, stream_);
@@ -224,10 +227,14 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
             for (int64_t off = 0; off < sg.rows; off += spass) {
                 const int n = (int) std::min<int64_t>(spass, sg.rows - off);
                 const int64_t r0 = sg.row0 + off;
-                idx_scores(w.qf + (size_t) r0 * H * g_.idx_dim, w.qw + (size_t) r0 * H, pos + r0, n, H, g_.top_k,
-                           sc, sg.keys, w.scores, sg.keys, stream_);
-                idx_topk(w.scores, sg.keys, pos + r0, n, g_.top_k, sg.keys, w.sel + (size_t) r0 * g_.top_k, w.top_scr,
-                         stream_);
+                if (!idx_scores_topk_filtered(w.qf + (size_t) r0 * H * g_.idx_dim, w.qw + (size_t) r0 * H, pos + r0, n, H,
+                                              g_.top_k, sc, sg.keys, w.scores, w.score_cap,
+                                              w.sel + (size_t) r0 * g_.top_k, stream_)) {
+                    idx_scores(w.qf + (size_t) r0 * H * g_.idx_dim, w.qw + (size_t) r0 * H, pos + r0, n, H, g_.top_k,
+                               sc, sg.keys, w.scores, sg.keys, stream_);
+                    idx_topk(w.scores, sg.keys, pos + r0, n, g_.top_k, sg.keys, w.sel + (size_t) r0 * g_.top_k, w.top_scr,
+                             stream_);
+                }
             }
             most = std::max(most, sg.keys);
         }

@@ -627,6 +627,7 @@ __global__ void __launch_bounds__(kDecScoreWarps * 32, 3) idx_scores_decode_gfx1
     bk::pdl_wait();
     idx_scores_decode_stage_gfx1030(qf, qw, pos, rows, top_k, idx, cs, scores, ld);
 }
+#include "sdsa_filter.cuh"
 #endif
 
 // ---- thin top-k and attention kernel wrappers -------------------------------------------------------------------------
@@ -1013,6 +1014,89 @@ void idx_topk(const float* scores, int64_t ld, const int32_t* pos, int rows, int
         }
     }
     check("idx_topk");
+}
+
+bool idx_scores_topk_filtered(const float* qf, const float* qw, const int32_t* pos, int rows, int heads, int top_k,
+                              const SdsaCache& c, int64_t max_keys, float* score_scratch, int64_t score_cap,
+                              int32_t* sel, void* stream) {
+#if defined(__HIPCC__)
+    static const bool enabled = []() {
+        const char* v = std::getenv("BASALT_SDSA_FILTER");
+        return !v || std::string_view(v) != "0";
+    }();
+    if (!enabled || rows <= 0 || heads != kIdxHeads || top_k != 2048 || max_keys < kFiltMinKeys ||
+        rows > kFiltMaxRows || !score_scratch || idx_is_gfx103x_device())
+        return false;
+    const int sample = max_keys >= 196608 ? 24576 : max_keys >= 65536 ? 16384 : 8192;
+    const bool decode = rows <= 8;
+    const int splits = decode ? kFiltDecSplits : kFiltWideSplits;
+    if (score_cap <= kFiltHdrU32) return false;
+    const int64_t body_floats = score_cap - kFiltHdrU32;
+    if ((int64_t) rows * sample > body_floats) return false;
+    const int64_t per_split64 = (body_floats / 2) / ((int64_t) rows * splits);
+    if (per_split64 < 512) return false;
+    const int per_split = (int) std::min<int64_t>(per_split64, 0x7fffffffLL);
+
+    const cudaStream_t st = (cudaStream_t) stream;
+    const int64_t cs = idx_stride(c);
+    auto* hdr = reinterpret_cast<uint32_t*>(score_scratch);
+    uint32_t* lb = hdr;
+    uint32_t* split_count = hdr + kFiltMaxRows;
+    uint32_t* overflow = hdr + (kFiltHdrU32 - 1);
+    float* sample_scores = score_scratch + kFiltHdrU32;
+    auto* cand = reinterpret_cast<uint2*>(score_scratch + kFiltHdrU32);
+
+    const int tile_k = decode ? kDecScoreKeys : kScoreKeys;
+    const int64_t split_tiles = ((max_keys + tile_k - 1) / tile_k + splits - 1) / splits;
+    const int64_t split_keys = split_tiles * tile_k;
+    const bool overflow_impossible = (int64_t) per_split >= split_keys;
+
+    // Never call hipStreamSynchronize inside stream capture (HIP graphs).
+    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+    const bool capturing =
+        (cudaStreamIsCapturing(st, &cap_status) == cudaSuccess && cap_status != cudaStreamCaptureStatusNone);
+    if (capturing && !overflow_impossible) return false;
+
+    if (decode) {
+        const dim3 sgrid((unsigned) ((sample + kDecScoreKeys - 1) / kDecScoreKeys),
+                         (unsigned) ((rows + kDecScoreRows - 1) / kDecScoreRows));
+        bk::launch_pdl(idx_sample_decode_kernel, sgrid, dim3(kDecScoreWarps * 32), 0, st, qf, qw, pos, rows, top_k,
+                       c.idx, cs, sample, sample_scores);
+        bk::launch_pdl(idx_threshold_kernel, dim3((unsigned) rows), dim3(kTopThreads), 0, st, sample_scores, sample,
+                       pos, top_k, splits, lb, split_count, overflow);
+        const dim3 fgrid((unsigned) splits, (unsigned) ((rows + kDecScoreRows - 1) / kDecScoreRows));
+        bk::launch_pdl(idx_filter_decode_kernel, fgrid, dim3(kDecScoreWarps * 32), 0, st, qf, qw, pos, rows, top_k,
+                       c.idx, cs, max_keys, split_keys, splits, lb, cand, per_split, split_count, overflow);
+        bk::launch_pdl(idx_cand_topk_kernel<kFiltDecSplits>, dim3((unsigned) rows), dim3(kTopThreads), 0, st, cand,
+                       per_split, split_count, overflow, pos, top_k, sel);
+    } else {
+        const dim3 sgrid((unsigned) ((sample + kScoreKeys - 1) / kScoreKeys),
+                         (unsigned) ((rows + kScoreRows - 1) / kScoreRows));
+        bk::launch_pdl(idx_sample_wide_kernel, sgrid, dim3(kScoreWarps * 32), 0, st, qf, qw, pos, rows, top_k,
+                       c.idx, cs, sample, sample_scores);
+        bk::launch_pdl(idx_threshold_kernel, dim3((unsigned) rows), dim3(kTopThreads), 0, st, sample_scores, sample,
+                       pos, top_k, splits, lb, split_count, overflow);
+        const dim3 fgrid((unsigned) splits, (unsigned) ((rows + kScoreRows - 1) / kScoreRows));
+        bk::launch_pdl(idx_filter_wide_kernel, fgrid, dim3(kScoreWarps * 32), 0, st, qf, qw, pos, rows, top_k,
+                       c.idx, cs, max_keys, split_keys, splits, lb, cand, per_split, split_count, overflow);
+        bk::launch_pdl(idx_cand_topk_kernel<kFiltWideSplits>, dim3((unsigned) rows), dim3(kTopThreads), 0, st, cand,
+                       per_split, split_count, overflow, pos, top_k, sel);
+    }
+    check("idx_scores_topk_filtered");
+    if (overflow_impossible) return true;
+
+    uint32_t h_ov = 0u;
+    if (cudaMemcpyAsync(&h_ov, overflow, sizeof(h_ov), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+        cudaStreamSynchronize(st) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    return h_ov == 0u;
+#else
+    (void) qf; (void) qw; (void) pos; (void) rows; (void) heads; (void) top_k; (void) c;
+    (void) max_keys; (void) score_scratch; (void) score_cap; (void) sel; (void) stream;
+    return false;
+#endif
 }
 
 size_t attn_scratch_bytes(int rows, int heads, int top_k, int64_t max_keys) {

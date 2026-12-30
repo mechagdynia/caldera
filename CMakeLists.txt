@@ -1934,6 +1934,9 @@ if(Python3_Interpreter_FOUND)
     add_executable(gfx12_quick2_test tests/kernels/gfx12_quick2_test.cpp)
     target_link_libraries(gfx12_quick2_test PRIVATE warnings)
     basalt_cpu_test(NAME gfx12_quick2_test COMMAND gfx12_quick2_test)
+    add_executable(sdsa_filter_test tests/models/mistral5/sdsa_filter_test.cpp)
+    target_link_libraries(sdsa_filter_test PRIVATE warnings)
+    basalt_cpu_test(NAME sdsa_filter_test COMMAND sdsa_filter_test)
   endif()
   # the flag tests start the executable, which cannot start on the hosted Windows runner (no cuBLAS runtime DLL,
   # as for version_flag_test); the Linux run covers the flags for every platform
