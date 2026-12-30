@@ -57,6 +57,10 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
         if (embeds) {
             replicate_streams(embeds, rows, g_.n_embd, w_.streams, stream_);
             body(w_, rows, head, keys, true);
+        } else if (ex->prefetch_enabled()) {
+            // Lookahead prefetch issues host-side predict() and dynamic per-layer overlay tables: run direct.
+            embed_streams(m_.embedding(), w_.io, rows, g_.n_embd, w_.streams, stream_);
+            body(w_, rows, head, keys, true);
         } else {
             const uint64_t key = ((uint64_t) keys << 16) | ((uint64_t) head << 8) | (uint64_t) rows;
             auto it = graphs_.find(key);
@@ -279,11 +283,12 @@ void Session::moe_start(Work& w, const MoeWeights& mw, const float* x, int rows,
 }
 
 // `warm`: the next block's first matrix, pulled into L2 while the merge waits on the host.
-void Session::moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, float* out, const Mx8* warm) {
+void Session::moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, float* out, const Mx8* warm,
+                         const unsigned long long* eff_tab) {
     const int E = g_.n_embd, LT = g_.n_latent, k = g_.n_used;
     if (!prompt_rows(rows) && ring && m_.experts()->off_card())
         m_.experts()->merge(mw.layer, rows, w.ex_rows, stream_, warm ? warm->w : nullptr,
-                            warm ? (size_t) warm->rows * (size_t) (warm->K / 128) * 132 : 0);
+                            warm ? (size_t) warm->rows * (size_t) (warm->K / 128) * 132 : 0, eff_tab);
     else if (!prompt_rows(rows) && m_.experts()->off_card() && m_.experts()->peer())
         m_.experts()->merge_peer(mw.layer, rows, w.ids, w.ex_rows, stream_);
     latent_combine(w.ex_rows, w.rw, rows, k, LT, mw.lat_norm, g_.rms_eps, w.latn, stream_);
@@ -294,7 +299,8 @@ void Session::moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, flo
 // experts from the tier's table. Those off the card are rung through the doorbell (merged by moe_finish); without `ring` (the
 // drafter's: a draft only has to be likely, and the window verifies it) those in RAM add nothing and a second card's still come
 // (its doorbell visit costs no CPU pool).
-const int32_t* Session::moe_route(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring) {
+const int32_t* Session::moe_route(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring,
+                                  const unsigned long long* eff_tab) {
     const int E = g_.n_embd, LT = g_.n_latent, k = g_.n_used;
     bk::RouterArgs ra;
     ra.n_expert = g_.n_expert, ra.n_embd = E, ra.k = k, ra.weight_scale = g_.routed_scale, ra.gate = bk::RouterGate::Sigmoid;
@@ -305,7 +311,7 @@ const int32_t* Session::moe_route(Work& w, const MoeWeights& mw, const float* x,
     bk::router_bf16(x, mw.router.w, mw.bias, rows, ra, w.rlog, ids, w.rw, stream_);
     bf16(mw.lat_down.w, LT, E, x, rows, w.lat, LT);
     if (ring) ex.peer_send(mw.layer, rows, w.lat, ids, stream_);   // the second card starts before the card's own experts
-    if (off) ex.ring(mw.layer, rows, w.lat, stream_);
+    if (off) ex.ring(mw.layer, rows, w.lat, stream_, eff_tab);
     else if (ex.off_card()) {   // the cards' alone: a second card's pairs through the doorbell, the RAM tier's left out
         cudaMemsetAsync(w.ex_rows, 0, (size_t) rows * k * LT * 4, stream_);
         if (ex.peer()) ex.ring_peer(mw.layer, rows, w.lat, ids, stream_);
@@ -313,11 +319,13 @@ const int32_t* Session::moe_route(Work& w, const MoeWeights& mw, const float* x,
     return ids;
 }
 
-void Session::decode_own(Work& w, const MoeWeights& mw, int rows, const int32_t* ids) {
+void Session::decode_own(Work& w, const MoeWeights& mw, int rows, const int32_t* ids,
+                         const unsigned long long* eff_tab) {
     const int LT = g_.n_latent, k = g_.n_used;
     TierExperts& ex = *m_.experts();
     bk::native_quantize_q8_1(w.lat, w.exq, LT, rows, stream_);   // the card's own: after the doorbell, which the CPU waits on
-    bk::moe_plan(ids, rows, k, g_.n_expert, ex.tab(mw.layer), w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, stream_);
+    bk::moe_plan(ids, rows, k, g_.n_expert, eff_tab ? eff_tab : ex.tab(mw.layer), w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst,
+                 w.ex_tok, stream_);
     bk::NativeExpertLayout L = bk::native_expert_layout(39, 39, LT, g_.n_ff_exp);
     bk::native_expert_gateless(L, g_.clamp);
     L.down_by_cols = ex.down_by_cols();
@@ -398,6 +406,8 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
             capture_taps(bi);
             continue;
         }
+        const unsigned long long* eff_tab = nullptr;
+        const int32_t* routed_ids = nullptr;
         if (b.moe.layer >= 0) {
             step({b.moe.read, b.moe.norm, w.xr, nullptr}, {b.attn.read, b.attn_norm, w.xa, xq}, 2);
             if (fork) {   // the card's own experts beside the mixer
@@ -406,14 +416,16 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
                 // the doorbell when experts are off the card, otherwise with the latent projection, a
                 // kernel that calls pdl_wait before it reads or writes anything; the product's own pdl_wait therefore
                 // still covers everything before it
-                const int32_t* ids = moe_route(w, b.moe, w.xr, rows, true);
+                eff_tab = m_.experts()->active_tab(b.moe.layer, stream_, side_);
+                routed_ids = moe_route(w, b.moe, w.xr, rows, true, eff_tab);
                 cudaEventRecord(fork_ev_, stream_);
                 cudaStreamWaitEvent(side_, fork_ev_, 0);
                 std::swap(stream_, side_);
                 {
                     const bk::PdlScope pdl(true, true);
-                    decode_own(w, b.moe, rows, ids);
+                    decode_own(w, b.moe, rows, routed_ids, eff_tab);
                 }
+                m_.experts()->release_prefetch_bank(b.moe.layer, stream_);
                 std::swap(stream_, side_);
                 cudaEventRecord(join_ev_, side_);
             } else {
@@ -433,9 +445,39 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
         shared_expert(w, b.moe, w.xf, rows, w.upd, xq != nullptr);
         if (fork) {
             cudaStreamWaitEvent(stream_, join_ev_, 0);
+            if (pred_.enabled && segs_.empty() && rows <= kRows && m_.experts()->prefetch_enabled()) {
+                const BlockWeights* next_moe = nullptr;
+                for (size_t nj = bi + 1; nj < blocks.size(); ++nj) {
+                    if (blocks[nj].moe.layer >= 0) {
+                        next_moe = &blocks[nj];
+                        break;
+                    }
+                }
+                if (next_moe && next_moe->moe.layer < (int) pred_.ev.size()) {
+                    const int k = g_.n_used, LT = g_.n_latent;
+                    latent_combine(w.ex_rows, w.rw, rows, k, LT, b.moe.lat_norm, eps, pred_.latn, stream_, routed_ids,
+                                   eff_tab);
+                    bf16(b.moe.lat_up.w, E, LT, pred_.latn, rows, pred_.upd, E);
+                    stream_peek2_read(w.streams, nullptr, nullptr, nullptr, w.upd, pred_.upd, b.ffn.write, b.ffn.retain,
+                                      g_.max_forget, {next_moe->moe.read, next_moe->moe.norm, pred_.xr, nullptr}, eps,
+                                      rows, E, stream_);
+                    bk::RouterArgs ra;
+                    ra.n_expert = g_.n_expert, ra.n_embd = E, ra.k = k, ra.weight_scale = g_.routed_scale;
+                    ra.gate = bk::RouterGate::Sigmoid;
+                    ra.bias_in_logit_space = g_.router_bias_in_logit_space;
+                    bk::router_bf16(pred_.xr, next_moe->moe.router.w, next_moe->moe.bias, rows, ra, pred_.rlog,
+                                    pred_.ids, pred_.rw, stream_);
+                    int32_t* h_dst = pred_.h_ids + (size_t) next_moe->moe.layer * kRows * k;
+                    cudaMemcpyAsync(h_dst, pred_.ids, (size_t) rows * k * sizeof(int32_t), cudaMemcpyDeviceToHost,
+                                    stream_);
+                    const cudaEvent_t ev = pred_.ev[(size_t) next_moe->moe.layer];
+                    cudaEventRecord(ev, stream_);
+                    m_.experts()->predict(next_moe->moe.layer, ev, h_dst, rows * k);
+                }
+            }
             const BlockWeights* nb = bi + 1 < blocks.size() ? &blocks[bi + 1] : nullptr;
             const Mx8* warm = !nb ? nullptr : nb->b.kind == Kind::Gdp ? &nb->gdp.in : nb->b.kind == Kind::Mlp ? &nb->up : &nb->sdsa.qkv;
-            moe_finish(w, b.moe, rows, true, w.routed, warm);
+            moe_finish(w, b.moe, rows, true, w.routed, warm, eff_tab);
         }
         pend = {w.upd, w.routed, b.ffn.write, b.ffn.retain};
         capture_taps(bi);

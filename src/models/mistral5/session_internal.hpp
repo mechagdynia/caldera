@@ -250,9 +250,12 @@ private:
                    bool keys_only, bool xq = false, int state = -1);
     void moe(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring, float* out);
     void moe_start(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring);
-    void moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, float* out, const Mx8* warm = nullptr);
-    const int32_t* moe_route(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring);
-    void decode_own(Work& w, const MoeWeights& mw, int rows, const int32_t* ids);
+    void moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, float* out, const Mx8* warm = nullptr,
+                    const unsigned long long* eff_tab = nullptr);
+    const int32_t* moe_route(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring,
+                             const unsigned long long* eff_tab = nullptr);
+    void decode_own(Work& w, const MoeWeights& mw, int rows, const int32_t* ids,
+                    const unsigned long long* eff_tab = nullptr);
     int chunk_from() const;
     bool file_prefill_windows() const;
     /// Up to `rows` rows through the prompt path; `rows` comes back as those taken (the path's buffers may hold fewer).
@@ -302,6 +305,13 @@ private:
     float* sidecar_taps_ = nullptr;          // [n_taps][kRows][E] optional block taps for .mtp sidecar (null when disabled)
     float* sidecar_h_last_ = nullptr;        // [n_taps][E] settled taps for .mtp sidecar (null when disabled)
     MtpSidecarScratch sidecar_scr_;          // per-session mutable scratch for .mtp sidecar (empty when disabled)
+    // Per-session Shortcut-MoE lookahead scratch (allocated only when BASALT_SHORTCUT_PREFETCH=1).
+    struct LookaheadScratch {
+        bool enabled = false;
+        float *latn = nullptr, *upd = nullptr, *xr = nullptr, *rlog = nullptr, *rw = nullptr;
+        int32_t *ids = nullptr, *h_ids = nullptr;   // h_ids: pinned [n_moe][kRows * n_used]
+        std::vector<cudaEvent_t> ev;                // [n_moe]
+    } pred_;
     int64_t win_pos_ = 0;                    // the last window's first position and rows (0 rows: settled)
     int win_rows_ = 0;
     int win_row0_ = 0;                       // its first row in the window it shared with other sessions

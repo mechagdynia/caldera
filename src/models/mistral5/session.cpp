@@ -353,8 +353,11 @@ bool Mistral5Model::shared_init(std::string& err) {
 
 Session::~Session() {
     if (stream_) cudaStreamSynchronize(stream_);
+    if (pred_.enabled && m_.experts()) m_.experts()->drain_prefetch();
     if (backed_ > 0) pk_.trim(0, m_.kv_pool());
     for (cudaEvent_t& e : stage_ev_)
+        if (e) cudaEventDestroy(e);
+    for (cudaEvent_t& e : pred_.ev)
         if (e) cudaEventDestroy(e);
     graphs_.clear();
     ds_.graphs.clear();
@@ -425,6 +428,36 @@ bool Session::init(std::string& err) {
             return false;
         }
         if (!sidecar_scr_.init(sc->header(), err)) return false;
+    }
+    if (m_.experts() && m_.experts()->prefetch_enabled() && g_.n_moe > 0) {
+        bool pf_ok = true;
+        const size_t E = (size_t) g_.n_embd, LT = (size_t) g_.n_latent;
+        const size_t P = (size_t) kRows * (size_t) g_.n_used;
+        pred_.latn = (float*) alloc((size_t) kRows * LT * sizeof(float), pf_ok);
+        pred_.upd = (float*) alloc((size_t) kRows * E * sizeof(float), pf_ok);
+        pred_.xr = (float*) alloc((size_t) kRows * E * sizeof(float), pf_ok);
+        pred_.rlog = (float*) alloc((size_t) kRows * (size_t) g_.n_expert * sizeof(float), pf_ok);
+        pred_.rw = (float*) alloc(P * sizeof(float), pf_ok);
+        pred_.ids = (int32_t*) alloc(P * sizeof(int32_t), pf_ok);
+        if (!pf_ok) {
+            err = "out of device memory for Shortcut-MoE lookahead scratch";
+            return false;
+        }
+        void* ph = nullptr;
+        if (cudaHostAlloc(&ph, (size_t) g_.n_moe * P * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess) {
+            err = "cannot pin Shortcut-MoE lookahead ids";
+            return false;
+        }
+        pinned_.push_back(ph);
+        pred_.h_ids = (int32_t*) ph;
+        pred_.ev.assign((size_t) g_.n_moe, nullptr);
+        for (cudaEvent_t& e : pred_.ev) {
+            if (cudaEventCreateWithFlags(&e, cudaEventDisableTiming) != cudaSuccess) {
+                err = "cannot create Shortcut-MoE lookahead event";
+                return false;
+            }
+        }
+        pred_.enabled = true;
     }
     draws_.init(g_.n_vocab, [this](size_t bytes) {
         bool k = true;

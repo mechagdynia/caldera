@@ -39,6 +39,18 @@ public:
     bool down_by_cols() const;
     /// Layer l's device table: n_expert blob addresses on the card, 0 off it.
     const unsigned long long* tab(int l) const;
+    /// True when Shortcut-MoE lookahead H2D prefetch staging is enabled (BASALT_SHORTCUT_PREFETCH=1).
+    bool prefetch_enabled() const;
+    /// Effective device table for layer l: if parity bank (l & 1) holds staged experts for layer l, waits on its
+    /// DMA completion on `main_stream` and `side_stream` and returns the overlay table; otherwise returns `tab(l)`.
+    const unsigned long long* active_tab(int l, cudaStream_t main_stream, cudaStream_t side_stream);
+    /// Marks the point on `side_stream` after layer l's grouped GPU experts finish reading its parity bank.
+    void release_prefetch_bank(int l, cudaStream_t side_stream);
+    /// Enqueues a non-blocking lookahead H2D prefetch for `next_layer` once `ready_ev` signals `h_pred_ids[0..count)`.
+    void predict(int next_layer, cudaEvent_t ready_ev, const int32_t* h_pred_ids, int count);
+    /// Drains any queued/in-flight lookahead prefetch work and synchronizes the prefetch stream (safe before
+    /// destroying session lookahead events or pinned buffers).
+    void drain_prefetch();
 
     /// The off-card tier's choice log doubles as the window router's output, rows * k IDs per layer.
     int32_t* choices(int l) const;
@@ -54,8 +66,8 @@ public:
     /// to the second card that holds layer l's experts, when the window runs card to card.
     void peer_send(int l, int rows, const float* x, const int32_t* ids, cudaStream_t stream);
     /// After layer l's router: the rows and choices of the pairs off the card to the host (`x` the experts' latent input
-    /// rows). The router has already written the choices into this layer's log.
-    void ring(int l, int rows, const float* x, cudaStream_t stream);
+    /// rows). The router has already written the choices into this layer's log. Optional `eff_tab` overrides `tab(l)`.
+    void ring(int l, int rows, const float* x, cudaStream_t stream, const unsigned long long* eff_tab = nullptr);
     /// A drafter's layer (no log, no CPU pool): only the pairs of the experts a second card holds go through the doorbell,
     /// and merge_peer lays their rows in; the rows of the others off the cards are left as they were (zeroed).
     bool peer() const;
@@ -64,7 +76,7 @@ public:
     /// After the card's own pairs: the host's rows of layer l into `out` (row r * k + slot); then the event if l ends a group. While
     /// it waits on the host, `warm_bytes` at `warm` (the next weights the window reads) come into L2.
     void merge(int l, int rows, float* out, cudaStream_t stream, const void* warm = nullptr,
-               size_t warm_bytes = 0);
+               size_t warm_bytes = 0, const unsigned long long* eff_tab = nullptr);
     /// Once the window is launched: the window before's choices through the tier's lookups and promotions, then each
     /// layer's queued copies go out behind its group's event.
     void issue_copies();

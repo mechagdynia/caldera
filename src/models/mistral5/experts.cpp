@@ -10,11 +10,13 @@
 #include "basalt/platform/memory.hpp"
 #include "models/mistral5/model.hpp"
 #include "models/mistral5/peer_direct.hpp"
+#include "models/mistral5/prefetch_queue.hpp"
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <thread>
@@ -38,8 +40,33 @@ struct TierExperts::Impl {
     unsigned long long* h_tab = nullptr;   // (0 for an expert the second card holds: the only ones its doorbell takes)
     std::vector<uint8_t> on_card;        // [layer * n_expert + e]
     std::vector<uint8_t> on_peer;        // [layer * n_expert + e] held by the layer's second card
+    std::vector<uint8_t> has_blob;       // [layer * n_expert + e] 1 when host_blob is non-null
     std::vector<const uint8_t*> blob;    // [layer * n_expert + e] the host blob of an expert off the card
+    std::vector<uint64_t> layer_blob_bytes;
     bool tables = false;
+    // Double-buffered Shortcut-MoE lookahead H2D prefetch staging (zero eviction of resident ExpertTier LRU slots).
+    bool prefetch_on = false;
+    uint64_t stage_slot_bytes = 0;
+    uint8_t* stage_mem[2] = {};
+    unsigned long long* d_eff_tab[2] = {};
+    unsigned long long* h_eff_tab[2] = {};
+    cudaStream_t prefetch_stream = nullptr;
+    cudaEvent_t prefetch_done[2] = {};
+    cudaEvent_t bank_free_ev[2] = {};
+    bool prefetch_done_armed[2] = {false, false};
+    bool bank_free_armed[2] = {false, false};
+    PrefetchPlanner planner;
+    struct PfReq {
+        int next_layer = -1;
+        cudaEvent_t ready_ev = nullptr;
+        const int32_t* h_pred_ids = nullptr;
+        int count = 0;
+    };
+    std::mutex pf_mu;
+    std::condition_variable pf_cv, pf_idle_cv;
+    std::vector<PfReq> pf_queue;
+    bool pf_busy = false, pf_stop = false;
+    std::thread pf_thread;
     // the tier's own tables as the last rebuild read them. The places an expert has change in them, except the card slots'
     // addresses, which change only where slots are lent or taken back, and the code that does that rebuilds (prompt_begin)
     std::vector<int32_t> seen_res, seen_ram;
@@ -83,6 +110,24 @@ struct TierExperts::Impl {
     std::string error;
 
     ~Impl() {
+        if (pf_thread.joinable()) {
+            {
+                std::lock_guard<std::mutex> lk(pf_mu);
+                pf_stop = true;
+                pf_queue.clear();
+            }
+            pf_cv.notify_all();
+            pf_thread.join();
+        }
+        if (prefetch_stream) cudaStreamSynchronize(prefetch_stream);
+        for (int b = 0; b < 2; ++b) {
+            if (prefetch_done[b]) cudaEventDestroy(prefetch_done[b]);
+            if (bank_free_ev[b]) cudaEventDestroy(bank_free_ev[b]);
+            if (stage_mem[b]) cudaFree(stage_mem[b]);
+            if (d_eff_tab[b]) cudaFree(d_eff_tab[b]);
+            if (h_eff_tab[b]) cudaFreeHost(h_eff_tab[b]);
+        }
+        if (prefetch_stream) cudaStreamDestroy(prefetch_stream);
         if (server.joinable()) {
             std::atomic_ref<uint32_t>(bell->abort).store(1, std::memory_order_release);
             stop.store(true, std::memory_order_seq_cst);
@@ -138,6 +183,10 @@ struct TierExperts::Impl {
         for (int p = 0; p < n; ++p) {
             const int e = ids_m[p], r = p / k;
             if (peer_only || e < 0 || e >= n_expert || on_card[base + e] || on_peer[base + e]) continue;
+            if (prefetch_on) {
+                std::lock_guard<std::mutex> lk(pf_mu);
+                if (planner.is_launched_staged(layer, e)) continue;
+            }
             int& j = job_of[(size_t) e];
             if (j < 0 || jobs[(size_t) j].nt == cpu::MAXT) {
                 j = nj++;
@@ -209,6 +258,92 @@ struct TierExperts::Impl {
         }
     }
 
+    void drain_prefetch() {
+        if (!prefetch_on) return;
+        {
+            std::unique_lock<std::mutex> lk(pf_mu);
+            pf_queue.clear();
+            pf_idle_cv.wait(lk, [&] { return pf_queue.empty() && !pf_busy; });
+            planner.reset();
+            prefetch_done_armed[0] = prefetch_done_armed[1] = false;
+            bank_free_armed[0] = bank_free_armed[1] = false;
+        }
+        if (prefetch_stream) (void) cudaStreamSynchronize(prefetch_stream);
+    }
+
+    void prefetch_loop() {
+        for (;;) {
+            PfReq req{};
+            {
+                std::unique_lock<std::mutex> lk(pf_mu);
+                pf_cv.wait(lk, [&] { return pf_stop || !pf_queue.empty(); });
+                if (pf_stop) return;
+                req = pf_queue.front();
+                pf_queue.erase(pf_queue.begin());
+                pf_busy = true;
+            }
+            if (req.ready_ev && core::window_sync::host_sync(req.ready_ev) == cudaSuccess) {
+                PrefetchPlan plan{};
+                bool wait_bank_free = false;
+                cudaEvent_t free_ev = nullptr;
+                bool wait_prev_done = false;
+                cudaEvent_t prev_done_ev = nullptr;
+                {
+                    std::lock_guard<std::mutex> lk(pf_mu);
+                    plan = planner.plan(req.next_layer, req.h_pred_ids, req.count, on_card.data(), on_peer.data(),
+                                        has_blob.data());
+                    if (plan.count > 0) {
+                        if (bank_free_armed[plan.bank]) {
+                            wait_bank_free = true;
+                            free_ev = bank_free_ev[plan.bank];
+                        }
+                        if (prefetch_done_armed[plan.bank]) {
+                            wait_prev_done = true;
+                            prev_done_ev = prefetch_done[plan.bank];
+                        }
+                    }
+                }
+                if (plan.count > 0) {
+                    const int b = plan.bank;
+                    // Host-sync previous prefetch_done[b] before overwriting pinned h_eff_tab[b].
+                    const bool prev_ok = !wait_prev_done || !prev_done_ev ||
+                                         core::window_sync::host_sync(prev_done_ev) == cudaSuccess;
+                    if (prev_ok) {
+                        if (wait_bank_free && free_ev) (void) cudaStreamWaitEvent(prefetch_stream, free_ev, 0);
+                        const size_t base = (size_t) plan.layer * (size_t) n_expert;
+                        std::memcpy(h_eff_tab[b], h_tab + base, (size_t) n_expert * sizeof(unsigned long long));
+                        const uint64_t bytes = layer_blob_bytes[(size_t) plan.layer];
+                        bool copy_ok = true;
+                        for (int i = 0; i < plan.count; ++i) {
+                            const int32_t e = plan.experts[(size_t) i];
+                            const uint8_t* src = blob[base + (size_t) e];
+                            uint8_t* dst = stage_mem[b] + (size_t) plan.slots[(size_t) i] * stage_slot_bytes;
+                            if (!src || cudaMemcpyAsync(dst, src, (size_t) bytes, cudaMemcpyHostToDevice,
+                                                        prefetch_stream) != cudaSuccess) {
+                                copy_ok = false;
+                                break;
+                            }
+                            h_eff_tab[b][e] = (unsigned long long) dst;
+                        }
+                        if (copy_ok &&
+                            cudaMemcpyAsync(d_eff_tab[b], h_eff_tab[b], (size_t) n_expert * sizeof(unsigned long long),
+                                            cudaMemcpyHostToDevice, prefetch_stream) == cudaSuccess &&
+                            cudaEventRecord(prefetch_done[b], prefetch_stream) == cudaSuccess) {
+                            std::lock_guard<std::mutex> lk(pf_mu);
+                            prefetch_done_armed[b] = true;
+                            (void) planner.commit_staged(plan);
+                        }
+                    }
+                }
+            }
+            {
+                std::lock_guard<std::mutex> lk(pf_mu);
+                pf_busy = false;
+            }
+            pf_idle_cv.notify_all();
+        }
+    }
+
     size_t tab_n() const { return (size_t) n_layers * n_expert; }
 
     // The tier's placement into the tables; false when an expert has no place at all.
@@ -236,6 +371,7 @@ struct TierExperts::Impl {
                 changed = changed || h_tab[tab_n() + base + e] != r;
                 h_tab[tab_n() + base + e] = r;
                 blob[base + e] = hb;
+                has_blob[base + e] = hb != nullptr ? 1 : 0;
             }
         }
         if (pd && !pd->push(stream, stream == nullptr, err)) return false;
@@ -316,6 +452,12 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
     const size_t tab_n = (size_t) p.n_layers * p.n_expert;
     p.on_card.assign(tab_n, 0);
     p.on_peer.assign(tab_n, 0);
+    p.has_blob.assign(tab_n, 0);
+    p.layer_blob_bytes.resize((size_t) p.n_layers, 0);
+    for (int l = 0; l < p.n_layers; ++l) {
+        p.layer_blob_bytes[(size_t) l] = m.pack().experts[(size_t) l].blob_bytes;
+        p.stage_slot_bytes = std::max<uint64_t>(p.stage_slot_bytes, (p.layer_blob_bytes[(size_t) l] + 255) / 256 * 256);
+    }
     p.layout = kernels::native_expert_layout(39, 39, g.n_latent, g.n_ff_exp);
     kernels::native_expert_gateless(p.layout, g.clamp);
     p.layout.down_by_cols = tier.down_by_cols();
@@ -365,6 +507,30 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
     }
     // the hand-off stays up even with every expert on the card: SLEEP gives the card's copies back
     p.off = true;
+    if (const char* pf_env = std::getenv("BASALT_SHORTCUT_PREFETCH"); pf_env && pf_env[0] == '1' && p.stage_slot_bytes > 0) {
+        int k_stage = kDefaultPrefetchSlots;
+        if (const char* s_env = std::getenv("BASALT_SHORTCUT_PREFETCH_SLOTS"); s_env && *s_env)
+            k_stage = std::clamp(std::atoi(s_env), 1, kMaxPrefetchSlots);
+        p.planner.init(p.n_layers, p.n_expert, k_stage);
+        bool pf_ok = cudaStreamCreateWithFlags(&p.prefetch_stream, cudaStreamNonBlocking) == cudaSuccess;
+        for (int b = 0; b < 2 && pf_ok; ++b) {
+            pf_ok = cudaMalloc(&p.stage_mem[b], (size_t) k_stage * p.stage_slot_bytes) == cudaSuccess &&
+                    cudaMalloc(&p.d_eff_tab[b], (size_t) p.n_expert * sizeof(unsigned long long)) == cudaSuccess &&
+                    cudaHostAlloc((void**) &p.h_eff_tab[b], (size_t) p.n_expert * sizeof(unsigned long long),
+                                  cudaHostAllocDefault) == cudaSuccess &&
+                    cudaEventCreateWithFlags(&p.prefetch_done[b], cudaEventDisableTiming) == cudaSuccess &&
+                    cudaEventCreateWithFlags(&p.bank_free_ev[b], cudaEventDisableTiming) == cudaSuccess;
+        }
+        if (pf_ok) {
+            p.prefetch_on = true;
+            p.pf_thread = std::thread([&p] { p.prefetch_loop(); });
+            basalt::log::info("basalt mistral5", "shortcut prefetch enabled: 2 banks x %d slots (%.1f MiB)", k_stage,
+                              (double) (2ull * k_stage * p.stage_slot_bytes) / (1024.0 * 1024.0));
+        } else {
+            cudaGetLastError();
+            basalt::log::warn("basalt mistral5", "shortcut prefetch disabled: could not allocate staging banks");
+        }
+    }
     if (p.off) {
         p.server = std::thread([&p] { p.serve(); });
         basalt::log::info("basalt mistral5", "experts: the card's from its tables, the others through the doorbell (%d pool workers%s)",
@@ -377,12 +543,54 @@ bool TierExperts::off_card() const { return impl_->off; }
 bool TierExperts::down_by_cols() const { return impl_->layout.down_by_cols; }
 const unsigned long long* TierExperts::tab(int l) const { return impl_->d_tab + (size_t) l * impl_->n_expert; }
 
+bool TierExperts::prefetch_enabled() const { return impl_->prefetch_on; }
+
+const unsigned long long* TierExperts::active_tab(int l, cudaStream_t main_stream, cudaStream_t side_stream) {
+    Impl& p = *impl_;
+    if (!p.prefetch_on) return tab(l);
+    bool ready = false;
+    {
+        std::lock_guard<std::mutex> lk(p.pf_mu);
+        ready = p.planner.activate_layer(l);
+    }
+    if (!ready) return tab(l);
+    const int b = l & 1;
+    (void) cudaStreamWaitEvent(main_stream, p.prefetch_done[b], 0);
+    if (side_stream && side_stream != main_stream) (void) cudaStreamWaitEvent(side_stream, p.prefetch_done[b], 0);
+    return p.d_eff_tab[b];
+}
+
+void TierExperts::release_prefetch_bank(int l, cudaStream_t side_stream) {
+    Impl& p = *impl_;
+    if (!p.prefetch_on || !side_stream) return;
+    std::lock_guard<std::mutex> lk(p.pf_mu);
+    if (!p.planner.bank_ready_for(l)) return;
+    const int b = l & 1;
+    if (cudaEventRecord(p.bank_free_ev[b], side_stream) == cudaSuccess) p.bank_free_armed[b] = true;
+}
+
+void TierExperts::predict(int next_layer, cudaEvent_t ready_ev, const int32_t* h_pred_ids, int count) {
+    Impl& p = *impl_;
+    if (!p.prefetch_on || !ready_ev || !h_pred_ids || count <= 0 || next_layer < 0 || next_layer >= p.n_layers) return;
+    {
+        std::lock_guard<std::mutex> lk(p.pf_mu);
+        if (p.pf_stop || p.pf_queue.size() >= 4) return;
+        for (const Impl::PfReq& r : p.pf_queue)
+            if (r.next_layer == next_layer) return;
+        p.pf_queue.push_back({next_layer, ready_ev, h_pred_ids, count});
+    }
+    p.pf_cv.notify_one();
+}
+
+void TierExperts::drain_prefetch() { impl_->drain_prefetch(); }
+
 int32_t* TierExperts::choices(int l) const { return impl_->d_log + (size_t) l * impl_->pairs; }
 
 bool TierExperts::begin_window(cudaStream_t stream, std::string& err) {
     Impl& p = *impl_;
     if (!p.off) return true;
     if (failed(err)) return false;
+    p.drain_prefetch();
     p.wake();
     // A file lookup can refill a RAM slot whose pointer is still in the host table. Finish the previous window,
     // learn its routes, and settle/refill the table before submitting a new user of those pointers.
@@ -403,9 +611,9 @@ void TierExperts::peer_send(int l, int rows, const float* x, const int32_t* ids,
     if (p.direct_on && l < p.pd->layers()) mistral5::peer_send(p.pd->link(l), ids, x, rows, p.k, p.width, stream);
 }
 
-void TierExperts::ring(int l, int rows, const float* x, cudaStream_t stream) {
+void TierExperts::ring(int l, int rows, const float* x, cudaStream_t stream, const unsigned long long* eff_tab) {
     Impl& p = *impl_;
-    moe_ring(choices(l), rows, p.k, tab(l), x, p.width, l, p.x_dev, p.ids_dev, p.bell_dev, p.seq, stream, false,
+    moe_ring(choices(l), rows, p.k, eff_tab ? eff_tab : tab(l), x, p.width, l, p.x_dev, p.ids_dev, p.bell_dev, p.seq, stream, false,
              p.direct_on && l < p.pd->layers() ? p.pd->link(l).has : nullptr);
 }
 
@@ -423,9 +631,9 @@ void TierExperts::merge_peer(int l, int rows, const int32_t* ids, float* out, cu
 }
 
 void TierExperts::merge(int l, int rows, float* out, cudaStream_t stream, const void* warm,
-                        size_t warm_bytes) {
+                        size_t warm_bytes, const unsigned long long* eff_tab) {
     Impl& p = *impl_;
-    moe_merge(choices(l), rows, p.k, tab(l), p.out_dev, out, p.width, p.bell_dev, p.seq, stream, warm, warm_bytes,
+    moe_merge(choices(l), rows, p.k, eff_tab ? eff_tab : tab(l), p.out_dev, out, p.width, p.bell_dev, p.seq, stream, warm, warm_bytes,
               p.direct_on && l < p.pd->layers() ? p.pd->link(l) : PeerLink{});
     if ((l + 1) % p.layers_per_event && l + 1 < p.learn_layers) return;
     cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
@@ -474,6 +682,7 @@ bool TierExperts::prompt_begin(cudaStream_t stream, std::string& err) {
     Impl& p = *impl_;
     if (!p.off) return true;
     if (failed(err)) return false;
+    p.drain_prefetch();
     if (p.tier->refills_ram_in_lookup()) return p.learn(err) && p.ready(stream, err);
     return p.ready(stream, err) && p.learn(err);
 }

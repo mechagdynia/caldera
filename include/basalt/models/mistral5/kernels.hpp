@@ -48,6 +48,13 @@ struct StreamRead {
 /// of the streams as written. Rows of up to 6,144 values, a multiple of 256.
 void stream_step(float* streams, const float* update, const float* update2, const float* write, const float* retain,
                  float max_forget, const StreamRead* reads, int n_reads, float eps, int rows, int width, void* stream);
+/// Read-only two-step stream peek: applies sublayer 0 (update0, write0, retain0; skipped if write0 is null) and
+/// sublayer 1 (update1 + update1b, write1, retain1; skipped if write1 is null) in registers without modifying
+/// `streams`, then computes `read` into `read.out`.
+void stream_peek2_read(const float* streams,
+                       const float* update0, const float* write0, const float* retain0,
+                       const float* update1, const float* update1b, const float* write1, const float* retain1,
+                       float max_forget, const StreamRead& read, float eps, int rows, int width, void* stream);
 
 // ---- glue -------------------------------------------------------------------------------------------------------------
 
@@ -56,8 +63,9 @@ void relu2(const float* x, float* y, int64_t n, float cap, void* stream);
 /// relu2 and the q8_1 codes of y in `yq` (the bits of basalt::kernels::native_quantize_q8_1 of y); n a multiple of 32.
 void relu2_q8_1(const float* x, float* y, void* yq, int64_t n, float cap, void* stream);
 /// out[r] = rms(sum_j w[r][j] e[r * k + j]) * norm (j in slot order): the routed experts' latent sum through its norm.
+/// When `ids` and `tab` are non-null, slots whose expert id is < 0 or whose `tab[id] == 0` are skipped (hit-only peek).
 void latent_combine(const float* e, const float* w, int rows, int k, int width, const float* norm, float eps, float* out,
-                    void* stream);
+                    void* stream, const int32_t* ids = nullptr, const unsigned long long* tab = nullptr);
 /// y = a + b over n values.
 void add(const float* a, const float* b, float* y, int64_t n, void* stream);
 /// lo[i] = bf16(x[i] - hi[i]) in place over hi[i] = bf16(x[i]): x's BF16 split hi + lo (about 16 significant bits), for

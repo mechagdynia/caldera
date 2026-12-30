@@ -251,6 +251,87 @@ __global__ void __launch_bounds__(kSplit * kThreads) step_rows_kernel(const Step
     }
 }
 
+struct Peek2Args {
+    const float* streams;
+    const float *u0, *w0, *r0;
+    const float *u1, *u1b, *w1, *r1;
+    float max_forget, eps;
+    int width;
+    StreamRead read;
+};
+
+// Read-only two-step stream peek: identical reduction order to step_rows_kernel, zero writes to `streams`.
+__global__ void __launch_bounds__(kSplit * kThreads) peek2_read_kernel(const Peek2Args a) {
+    __shared__ float part[kSplit][kThreads / 32];
+    __shared__ float slice_sum[kSplit];
+    bk::pdl_wait();
+    const int r = blockIdx.x, W = a.width, n = W / kSplit, sl = threadIdx.x / kThreads, tt = threadIdx.x % kThreads;
+    const int base = sl * n;
+    const float* x = a.streams + (size_t) r * kStreams * W;
+    float wr0[kStreams], ret0[kStreams], wr1[kStreams], ret1[kStreams], f[kStreams];
+    if (a.w0) {
+#pragma unroll
+        for (int s = 0; s < kStreams; ++s) {
+            wr0[s] = 2.0f * sigmoidf(a.w0[s]);
+            ret0[s] = 1.0f - a.max_forget * sigmoidf(-a.r0[s]);
+        }
+    }
+    if (a.w1) {
+#pragma unroll
+        for (int s = 0; s < kStreams; ++s) {
+            wr1[s] = 2.0f * sigmoidf(a.w1[s]);
+            ret1[s] = 1.0f - a.max_forget * sigmoidf(-a.r1[s]);
+        }
+    }
+#pragma unroll
+    for (int s = 0; s < kStreams; ++s) f[s] = sigmoidf(a.read.logit[s]);
+    float o[kPer], ss = 0.f;
+#pragma unroll
+    for (int k = 0; k < kPer; ++k) {
+        const bool in = tt + k * kThreads < n;
+        float t = 0.f;
+        if (in) {
+            const int i = base + tt + k * kThreads;
+            const float u0 = a.w0 ? a.u0[(size_t) r * W + i] : 0.f;
+            float u1 = 0.f;
+            if (a.w1) {
+                u1 = a.u1[(size_t) r * W + i];
+                if (a.u1b) u1 += a.u1b[(size_t) r * W + i];
+            }
+#pragma unroll
+            for (int s = 0; s < kStreams; ++s) {
+                float xs = x[(size_t) s * W + i];
+                if (a.w0) xs = xs * ret0[s] + u0 * wr0[s];
+                if (a.w1) xs = xs * ret1[s] + u1 * wr1[s];
+                t += f[s] * xs;
+            }
+        }
+        o[k] = t;
+        ss += t * t;
+    }
+#pragma unroll
+    for (int o2 = 16; o2; o2 >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, o2);
+    if ((tt & 31) == 0) part[sl][tt >> 5] = ss;
+    __syncthreads();
+    if (tt == 0) {
+        float t = 0.f;
+        for (int w = 0; w < kThreads / 32; ++w) t += part[sl][w];
+        slice_sum[sl] = t;
+    }
+    __syncthreads();
+    float tot = 0.f;
+    for (int b = 0; b < kSplit; ++b) tot += slice_sum[b];
+    const float inv = 1.0f / sqrtf(tot / (float) W + a.eps);
+#pragma unroll
+    for (int k = 0; k < kPer; ++k) {
+        if (tt + k * kThreads >= n) break;
+        const int i = base + tt + k * kThreads;
+        const float y = o[k] * inv * a.read.norm[i];
+        a.read.out[(size_t) r * W + i] = y;
+        if (a.read.out_q) q8_1_put(y, static_cast<Q81*>(a.read.out_q) + (size_t) r * (W / 32), i);
+    }
+}
+
 // y = relu(cap tanh(x / cap))^2 and its q8_1 codes: a warp a block of 32 values
 __global__ void relu2_q8_1_kernel(const float* __restrict__ x, float* __restrict__ y, Q81* __restrict__ yq, int64_t n,
                                   float cap) {
@@ -293,6 +374,20 @@ void stream_step(float* streams, const float* update, const float* update2, cons
 #endif
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
         throw std::runtime_error(std::string("mistral5 stream_step: ") + cudaGetErrorString(e));
+}
+
+void stream_peek2_read(const float* streams,
+                       const float* update0, const float* write0, const float* retain0,
+                       const float* update1, const float* update1b, const float* write1, const float* retain1,
+                       float max_forget, const StreamRead& read, float eps, int rows, int width, void* stream) {
+    if (rows <= 0) return;
+    if (width % (kSplit * 32) != 0 || width > kSplit * kThreads * kPer || !read.logit || !read.norm || !read.out ||
+        (write0 && (!update0 || !retain0)) || (write1 && (!update1 || !retain1)))
+        throw std::runtime_error("mistral5 stream_peek2_read: invalid arguments");
+    Peek2Args a{streams, update0, write0, retain0, update1, update1b, write1, retain1, max_forget, eps, width, read};
+    bk::launch_pdl(peek2_read_kernel, dim3((unsigned) rows), dim3(kSplit * kThreads), 0, (cudaStream_t) stream, a);
+    if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
+        throw std::runtime_error(std::string("mistral5 stream_peek2_read: ") + cudaGetErrorString(e));
 }
 
 }  // namespace basalt::models::mistral5

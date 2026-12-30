@@ -1940,6 +1940,11 @@ if(Python3_Interpreter_FOUND)
     add_executable(gdp_fused_test tests/models/mistral5/gdp_fused_test.cpp)
     target_link_libraries(gdp_fused_test PRIVATE warnings)
     basalt_cpu_test(NAME gdp_fused_test COMMAND gdp_fused_test)
+
+    add_executable(mistral5_prefetch_test tests/models/mistral5/prefetch_test.cpp)
+    target_include_directories(mistral5_prefetch_test PRIVATE src include)
+    target_link_libraries(mistral5_prefetch_test PRIVATE warnings)
+    basalt_cpu_test(NAME mistral5_prefetch_test COMMAND mistral5_prefetch_test)
   endif()
   # the flag tests start the executable, which cannot start on the hosted Windows runner (no cuBLAS runtime DLL,
   # as for version_flag_test); the Linux run covers the flags for every platform

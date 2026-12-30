@@ -113,6 +113,21 @@ void test_residual() {
     stream_step(d_st + (size_t) 3 * kStreams * W, nullptr, nullptr, nullptr, nullptr, mf, &one, 1, eps, 1, W, nullptr);
     const auto o_one = host(d_o1, W);
     expect(std::equal(o_one.begin(), o_one.end(), a0.begin() + (size_t) 3 * W), "stream_step: a row alone is bitwise the call");
+    {
+        // stream_peek2_read must match 2 sequential stream_step calls without mutating streams.
+        float *d_st_ref = dev(st), *d_st_peek = dev(st);
+        float *d_p_ref = zeros<float>((size_t) R * W), *d_p_got = zeros<float>((size_t) R * W);
+        StreamRead p_rd{d_lg, rd[0].norm, d_p_ref, nullptr};
+        stream_step(d_st_ref, d_up, nullptr, d_wl, d_rl, mf, nullptr, 0, eps, R, W, nullptr);
+        stream_step(d_st_ref, d_up, d_up2, d_wl, d_rl, mf, &p_rd, 1, eps, R, W, nullptr);
+        StreamRead peek_rd{d_lg, rd[0].norm, d_p_got, nullptr};
+        stream_peek2_read(d_st_peek, d_up, d_wl, d_rl, d_up, d_up2, d_wl, d_rl, mf, peek_rd, eps, R, W, nullptr);
+        const auto got_p = host(d_p_got, (size_t) R * W), ref_p = host(d_p_ref, (size_t) R * W);
+        expect(rel_err(got_p, std::vector<double>(ref_p.begin(), ref_p.end()), 1e-2) < 1e-5,
+               "stream_peek2_read matches 2x stream_step");
+        expect(host(d_st_peek, st.size()) == st, "stream_peek2_read does not mutate streams");
+        for (void* p : {(void*) d_st_ref, (void*) d_st_peek, (void*) d_p_ref, (void*) d_p_got}) cudaFree(p);
+    }
     const double us = time_us([&] { stream_step(d_st, d_up, d_up2, d_wl, d_rl, mf, rd, 2, eps, 4, W, nullptr); }, 200);
     const size_t bytes = (4 * W * (2 * kStreams + 4) + 2 * W + 4 * kStreams) * sizeof(float) + (4 * W / 32) * 36;
     std::printf("bench stream_step write + 2 reads + q8_1, 4 rows: %.2f us %.1f GB/s\n", us, bytes / (us * 1000));
