@@ -758,7 +758,7 @@ bool ExpertTier::attach(std::string& err) {
     promoted_ = 0;
     if (!plan_ext(err) || !open_route(err)) return false;   // after the RAM tier is pinned: its registration takes VRAM too
     open_fetch_scratch();
-    cost_policy_enabled_ = core::policy::expert_cost_policy_enabled() && offloaded() > 0;
+    cost_policy_enabled_ = core::policy::expert_cost_policy_enabled() && !all_on_main();
     return true;
 }
 
