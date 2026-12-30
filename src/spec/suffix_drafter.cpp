@@ -17,24 +17,38 @@ uint64_t mix(uint64_t x) {
     return x ^ (x >> 33);
 }
 
-// Returns the byte offset where the line body starts if `line` begins with a line-number prefix
-// (`^[ \t]*[0-9]{1,7}(?: \| ?|[|:\t])`), or std::string_view::npos otherwise.
-size_t line_number_prefix_len(std::string_view line) {
+// Parses a leading line-number prefix (`^[ \t]*[0-9]{1,7}(?: \| ?|\u2192|[|:\t])`).
+// On match, writes the parsed line number to `line_num` and returns the byte offset of the line body.
+size_t parse_line_number_prefix(std::string_view line, uint64_t& line_num) {
     size_t p = 0;
     while (p < line.size() && (line[p] == ' ' || line[p] == '\t')) ++p;
     const size_t d0 = p;
-    while (p < line.size() && line[p] >= '0' && line[p] <= '9') ++p;
+    uint64_t num = 0;
+    while (p < line.size() && line[p] >= '0' && line[p] <= '9') {
+        if (p - d0 >= 7) return std::string_view::npos;
+        num = num * 10 + (uint64_t) (line[p] - '0');
+        ++p;
+    }
     const size_t d_len = p - d0;
-    if (d_len == 0 || d_len > 7 || p >= line.size()) return std::string_view::npos;
+    if (d_len == 0 || p >= line.size()) return std::string_view::npos;
     if (line[p] == ' ') {
         if (p + 1 < line.size() && line[p + 1] == '|') {
             p += 2;
             if (p < line.size() && line[p] == ' ') ++p;
+            line_num = num;
             return p;
         }
         return std::string_view::npos;
     }
-    if (line[p] == '|' || line[p] == ':' || line[p] == '\t') return p + 1;
+    if (p + 2 < line.size() && (uint8_t) line[p] == 0xE2u && (uint8_t) line[p + 1] == 0x86u &&
+        (uint8_t) line[p + 2] == 0x92u) {
+        line_num = num;
+        return p + 3;
+    }
+    if (line[p] == '|' || line[p] == ':' || line[p] == '\t') {
+        line_num = num;
+        return p + 1;
+    }
     return std::string_view::npos;
 }
 
@@ -428,18 +442,19 @@ void SuffixDrafter::index_prompt_views(const std::function<std::string_view(int3
         bool any_numbered = false;
         size_t pos = 0;
         while (pos < seg.size()) {
-            size_t run_start = pos;
             int numbered_lines = 0;
+            uint64_t last_num = 0;
             stripped.clear();
             size_t cur = pos;
             while (cur < seg.size()) {
                 const size_t nl = seg.find('\n', cur);
                 const size_t line_end = (nl == std::string::npos) ? seg.size() : nl + 1;
                 const std::string_view line(seg.data() + cur, line_end - cur);
-                const size_t pfx = line_number_prefix_len(line);
-                if (pfx != std::string_view::npos) {
-                    if (numbered_lines == 0) run_start = cur;
+                uint64_t lnum = 0;
+                const size_t pfx = parse_line_number_prefix(line, lnum);
+                if (pfx != std::string_view::npos && (numbered_lines == 0 || lnum == last_num + 1)) {
                     ++numbered_lines;
+                    last_num = lnum;
                     stripped.append(line.substr(pfx));
                     cur = line_end;
                 } else {

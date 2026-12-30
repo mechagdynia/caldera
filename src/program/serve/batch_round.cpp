@@ -439,14 +439,16 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
         }
         if (w.solo) {
             const double ms = s.window_cold() ? 0.0 : std::chrono::duration<double, std::milli>(Clock::now() - w.round0).count() - s.window_capture_ms();
-            if (!w.from_grammar) {
+            if (sl.penalized) {
+                bpolicy->observe_cost(T, ms);
+            } else if (!w.from_grammar) {
                 if (w.from_sfx) bpolicy->observe(true, T, a, w.match, ms);
                 else bpolicy->observe_window(w.chance, T, a, ms);
             } else {
                 bpolicy->observe_cost(T, ms);
                 if (!w.from_sfx && w.n_neural > 0) bpolicy->observe_chances(w.chance, w.n_neural + 1, std::min(a, w.n_neural));
             }
-        } else if (!w.from_sfx) {
+        } else if (!w.from_sfx && !sl.penalized) {
             if (!w.from_grammar) bpolicy->observe_chances(w.chance, T, a);
             else if (w.n_neural > 0) bpolicy->observe_chances(w.chance, w.n_neural + 1, std::min(a, w.n_neural));
         }

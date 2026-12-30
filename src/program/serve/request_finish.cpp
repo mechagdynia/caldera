@@ -163,6 +163,7 @@ Flow Request::complete() {
             sl.sfx = std::move(sfx);
             sl.active = true;
             sl.pen_n = req_sp.penalty_last_n;
+            sl.penalized = penalized_request();
             slot_init(sl);
             sl.x = x;
             sl.p = p;

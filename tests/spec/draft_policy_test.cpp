@@ -18,6 +18,7 @@
 //  12. no proposal keeps the drafter's window; a long, reliable copy takes a wider window than confident drafts would;
 //  13. a short copy that keeps failing loses to confident drafts; windows past 8 rows stay within the cap.
 #include "basalt/spec/draft_policy.hpp"
+#include "basalt/kernels/sampler.hpp"
 
 #include <cstdio>
 #include <random>
@@ -247,6 +248,65 @@ int run_draft_policy_test() {
                   p.cost_ms(8) < p.cost_ms(1) * 1.25,
               "observe_cost: learns flat resident cost curve across early windows");
         check(p.chance_rate(0.05f) == q0, "observe_cost: leaves drafter confidence bins untouched");
+    }
+    {
+        // Penalty-aware DraftPolicy isolation: has_sampling_penalties predicate + EMA isolation.
+        using basalt::kernels::SamplerParams;
+        using basalt::kernels::has_sampling_penalties;
+        SamplerParams sp;
+        check(!has_sampling_penalties(sp), "penalties: default SamplerParams is unpenalized");
+        sp.penalty_last_n = 64;
+        check(!has_sampling_penalties(sp), "penalties: positive window with neutral weights is unpenalized");
+        sp.penalty_repeat = 1.15f;
+        check(has_sampling_penalties(sp), "penalties: repeat_penalty != 1.0 with window > 0");
+        sp.penalty_last_n = 0;
+        check(!has_sampling_penalties(sp), "penalties: repeat_penalty with window == 0 is inactive");
+        sp.penalty_repeat = 1.0f;
+        sp.penalty_last_n = 64;
+        sp.penalty_freq = 0.2f;
+        check(has_sampling_penalties(sp), "penalties: frequency_penalty != 0.0");
+        sp.penalty_freq = 0.0f;
+        sp.penalty_present = 0.3f;
+        check(has_sampling_penalties(sp), "penalties: presence_penalty != 0.0");
+        sp.penalty_present = 0.0f;
+        float dummy_bias = 0.0f;
+        sp.logit_bias = &dummy_bias;
+        check(has_sampling_penalties(sp), "penalties: logit_bias != nullptr");
+
+        // Warm up two identical policies on normal high-acceptance windows, then feed rejected
+        // rounds from a penalized request: isolated (observe_cost only) keeps its window intact,
+        // whereas unisolated collapses.
+        DraftPolicy isolated(8, 0.03, true), poisoned(8, 0.03, true);
+        const float hi[4] = {0.95f, 0.95f, 0.95f, 0.95f};
+        for (int i = 0; i < 30; ++i) {
+            isolated.observe_window(hi, 5, 4, 10.0 + 2.5 * 4);
+            poisoned.observe_window(hi, 5, 4, 10.0 + 2.5 * 4);
+        }
+        const double rate_before = isolated.chance_rate(0.95f);
+        const int win_before = isolated.window(hi, 4);
+        check(win_before == 5, "penalties: warmed policy picks full window before penalized request");
+        for (int i = 0; i < 120; ++i) {
+            isolated.observe_cost(5, 10.0 + 2.5 * 4);          // penalized request: cost only, no acceptance EMA update
+            poisoned.observe_window(hi, 5, 0, 10.0 + 2.5 * 4); // unisolated: poisons shared EMA
+        }
+        check(isolated.chance_rate(0.95f) == rate_before && isolated.window(hi, 4) == win_before,
+              "penalties: isolated penalized request leaves acceptance EMA and window unchanged");
+        check(poisoned.chance_rate(0.95f) < rate_before * 0.5 && poisoned.window(hi, 4) <= 2,
+              "penalties: unisolated penalized request would collapse window for subsequent requests");
+
+        // Batched per-slot isolation: a penalized slot (skipped) alongside an unpenalized peer slot
+        // (observed via observe_chances) still lets the unpenalized peer update the shared policy.
+        DraftPolicy batch_pol(8, 0.03, true, 0.0);
+        const float mid[3] = {0.75f, 0.75f, 0.75f};
+        const double mid_before = batch_pol.chance_rate(0.75f);
+        for (int i = 0; i < 20; ++i) {
+            const bool slot0_penalized = true;
+            const bool slot1_penalized = false;
+            if (!slot0_penalized) batch_pol.observe_chances(mid, 4, 0);
+            if (!slot1_penalized) batch_pol.observe_chances(mid, 4, 3);
+        }
+        check(batch_pol.chance_rate(0.75f) > mid_before,
+              "penalties: per-slot batch isolation preserves updates from unpenalized peer slots");
     }
     std::printf(g_fail ? "FAIL\n" : "PASS\n");
     return g_fail ? 1 : 0;

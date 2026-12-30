@@ -462,6 +462,49 @@ void unit_tests() {
             check(k > 0 && to_str(out, k) == "return msg;\\n",
                   "JSON-escaped stripped view matches numbered prompt code");
         }
+
+        // 4) UTF-8 arrow (`\u2192`) line-number prefix (Claude Code / `cat -n` format),
+        //    non-monotonic numeric prefix rejection, and back-to-back file resets.
+        {
+            SuffixDrafter d;
+            append_str(d, "     1\xE2\x86\x92" "void arrow_one();\n     2\xE2\x86\x92" "void arrow_two();\n");
+            d.index_prompt_views(bytes, encode);
+
+            append_str(d, "void arrow_one();\n");
+            int32_t out[32] = {};
+            const int k = d.propose(32, out);
+            check(k > 0 && to_str(out, k).rfind("void arrow_two();\n", 0) == 0,
+                  "UTF-8 arrow line-number prefix stripped");
+        }
+        {
+            SuffixDrafter d;
+            append_str(d, "10: year_one();\n25: year_two();\n1999: year_three();\n");
+            d.index_prompt_views(bytes, encode);
+
+            append_str(d, "year_one();\n");
+            int32_t out[32] = {};
+            const int k = d.propose(32, out);
+            check(k > 0 && to_str(out, k).rfind("25:", 0) == 0,
+                  "non-monotonic numeric prefixes are not stripped into auxiliary views");
+        }
+        {
+            SuffixDrafter d;
+            append_str(d, "1\xE2\x86\x92" "file_a1();\n2\xE2\x86\x92" "file_a2();\n"
+                          "1\xE2\x86\x92" "file_b1();\n2\xE2\x86\x92" "file_b2();\n");
+            d.index_prompt_views(bytes, encode);
+
+            append_str(d, "file_a1();\n");
+            int32_t out[32] = {};
+            int k = d.propose(32, out);
+            check(k > 0 && to_str(out, k) == "file_a2();\n",
+                  "back-to-back numbered files: first file stops cleanly at line reset");
+
+            d.append(256);
+            append_str(d, "file_b1();\n");
+            k = d.propose(32, out);
+            check(k > 0 && to_str(out, k) == "file_b2();\n",
+                  "back-to-back numbered files: second file indexed after line reset");
+        }
     }
     std::printf("suffix_drafter unit tests: %s\n", g_fail ? "FAILED" : "OK");
 }

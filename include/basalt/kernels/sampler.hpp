@@ -85,6 +85,14 @@ struct SamplerParams {
     int n_drawn = 0;
 };
 
+// True when non-default repetition/frequency/presence penalties or a logit bias alter the
+// token distribution away from the base model's logits (used to isolate DraftPolicy EMAs).
+inline bool has_sampling_penalties(const SamplerParams& sp) {
+    const bool rep = sp.penalty_last_n > 0 &&
+                     (sp.penalty_repeat != 1.0f || sp.penalty_freq != 0.0f || sp.penalty_present != 0.0f);
+    return rep || sp.logit_bias != nullptr;
+}
+
 // logits (n_tokens, n_vocab) -> one sampled token id per row in `out`.
 //
 // **`logits` AND `out` ARE DEVICE POINTERS.**  This is a CUDA kernel launch, not a host function, and nothing
