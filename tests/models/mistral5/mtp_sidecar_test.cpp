@@ -1,6 +1,10 @@
-// tests/models/mistral5/mtp_sidecar_test.cpp - CPU unit tests for Mistral 5 .mtp sidecar format validation,
-// blended MTP + EAGLE-3 forward numerical parity, and speculative verification + KV rollback consistency.
+// tests/models/mistral5/mtp_sidecar_test.cpp - unit and GPU parity tests for Mistral 5 .mtp sidecar format validation,
+// blended MTP + EAGLE-3 forward numerical parity, HIP/CUDA glue kernels (swiglu_mul, blend_logits, map_token_id), and
+// speculative verification + KV rollback consistency.
+#include "basalt/models/mistral5/kernels.hpp"
 #include "models/mistral5/mtp_sidecar.hpp"
+
+#include <cuda_runtime.h>
 
 #include <cmath>
 #include <cstdint>
@@ -321,6 +325,117 @@ void test_speculative_verification_and_kv_rollback(const std::filesystem::path& 
     check(total_rollbacks > 0, "KV rollback path was exercised");
 }
 
+void test_gpu_kernels_parity() {
+    int n_dev = 0;
+    const cudaError_t dev_err = cudaGetDeviceCount(&n_dev);
+    check(dev_err == cudaSuccess && n_dev > 0, "GPU device available for HIP/CUDA kernel parity");
+    if (dev_err != cudaSuccess || n_dev <= 0) return;
+
+    std::mt19937 rng(2026);
+    std::uniform_real_distribution<float> dist(-4.0f, 4.0f);
+
+    // 1. swiglu_mul parity across non-aligned tail (1027) and Mistral-5 FFN width (16384)
+    {
+        double max_abs = 0.0, max_rel = 0.0;
+        for (int64_t n : {int64_t{1027}, int64_t{16384}}) {
+            std::vector<float> h_gate(static_cast<size_t>(n)), h_up(static_cast<size_t>(n)), h_out(static_cast<size_t>(n));
+            for (int64_t i = 0; i < n; ++i) {
+                h_gate[static_cast<size_t>(i)] = dist(rng);
+                h_up[static_cast<size_t>(i)] = dist(rng);
+            }
+            float *d_gate = nullptr, *d_up = nullptr;
+            const size_t bytes = static_cast<size_t>(n) * sizeof(float);
+            check(cudaMalloc(&d_gate, bytes) == cudaSuccess && cudaMalloc(&d_up, bytes) == cudaSuccess,
+                  "swiglu_mul: device alloc");
+            check(cudaMemcpy(d_gate, h_gate.data(), bytes, cudaMemcpyHostToDevice) == cudaSuccess &&
+                  cudaMemcpy(d_up, h_up.data(), bytes, cudaMemcpyHostToDevice) == cudaSuccess,
+                  "swiglu_mul: H2D copy");
+            swiglu_mul(d_gate, d_up, n, nullptr);
+            check(cudaDeviceSynchronize() == cudaSuccess &&
+                  cudaMemcpy(h_out.data(), d_gate, bytes, cudaMemcpyDeviceToHost) == cudaSuccess,
+                  "swiglu_mul: kernel + D2H copy");
+            (void) cudaFree(d_gate);
+            (void) cudaFree(d_up);
+
+            for (int64_t i = 0; i < n; ++i) {
+                const double g = h_gate[static_cast<size_t>(i)];
+                const double ref = (g / (1.0 + std::exp(-g))) * static_cast<double>(h_up[static_cast<size_t>(i)]);
+                const double err = std::abs(static_cast<double>(h_out[static_cast<size_t>(i)]) - ref);
+                max_abs = std::max(max_abs, err);
+                max_rel = std::max(max_rel, err / std::max(std::abs(ref), 1e-6));
+            }
+        }
+        std::printf("  swiglu_mul GPU vs fp64 CPU: max_abs=%.3e max_rel=%.3e\n", max_abs, max_rel);
+        check(max_abs < 1e-5 && max_rel < 1e-5, "swiglu_mul GPU parity matches double-precision CPU reference");
+    }
+
+    // 2. blend_logits parity across alpha in {0.0, 0.35, 0.5, 1.0} and sizes {1027, 32768}
+    {
+        double max_abs = 0.0, max_rel = 0.0;
+        for (int64_t n : {int64_t{1027}, int64_t{32768}}) {
+            std::vector<float> h_mtp(static_cast<size_t>(n)), h_e3(static_cast<size_t>(n)), h_out(static_cast<size_t>(n));
+            for (int64_t i = 0; i < n; ++i) {
+                h_mtp[static_cast<size_t>(i)] = dist(rng) * 2.0f;
+                h_e3[static_cast<size_t>(i)] = dist(rng) * 2.0f;
+            }
+            float *d_mtp = nullptr, *d_e3 = nullptr, *d_out = nullptr;
+            const size_t bytes = static_cast<size_t>(n) * sizeof(float);
+            check(cudaMalloc(&d_mtp, bytes) == cudaSuccess && cudaMalloc(&d_e3, bytes) == cudaSuccess &&
+                  cudaMalloc(&d_out, bytes) == cudaSuccess,
+                  "blend_logits: device alloc");
+            check(cudaMemcpy(d_mtp, h_mtp.data(), bytes, cudaMemcpyHostToDevice) == cudaSuccess &&
+                  cudaMemcpy(d_e3, h_e3.data(), bytes, cudaMemcpyHostToDevice) == cudaSuccess,
+                  "blend_logits: H2D copy");
+            for (float alpha : {0.0f, 0.35f, 0.5f, 1.0f}) {
+                blend_logits(d_mtp, d_e3, alpha, n, d_out, nullptr);
+                check(cudaDeviceSynchronize() == cudaSuccess &&
+                      cudaMemcpy(h_out.data(), d_out, bytes, cudaMemcpyDeviceToHost) == cudaSuccess,
+                      "blend_logits: kernel + D2H copy");
+                for (int64_t i = 0; i < n; ++i) {
+                    const double ref = (1.0 - static_cast<double>(alpha)) * static_cast<double>(h_mtp[static_cast<size_t>(i)]) +
+                                       static_cast<double>(alpha) * static_cast<double>(h_e3[static_cast<size_t>(i)]);
+                    const double err = std::abs(static_cast<double>(h_out[static_cast<size_t>(i)]) - ref);
+                    max_abs = std::max(max_abs, err);
+                    max_rel = std::max(max_rel, err / std::max(std::abs(ref), 1e-2));
+                }
+            }
+            (void) cudaFree(d_mtp);
+            (void) cudaFree(d_e3);
+            (void) cudaFree(d_out);
+        }
+        std::printf("  blend_logits GPU vs fp64 CPU: max_abs=%.3e max_rel=%.3e\n", max_abs, max_rel);
+        check(max_abs < 1e-5 && max_rel < 1e-4, "blend_logits GPU parity matches double-precision CPU reference");
+    }
+
+    // 3. map_token_id exact integer lookup parity
+    {
+        constexpr int kMapSize = 1024;
+        std::vector<int32_t> h_map(kMapSize);
+        for (int i = 0; i < kMapSize; ++i) h_map[static_cast<size_t>(i)] = (i * 131 + 17) % 131072;
+        int32_t *d_map = nullptr, *d_idx = nullptr, *d_out = nullptr;
+        check(cudaMalloc(&d_map, kMapSize * sizeof(int32_t)) == cudaSuccess &&
+              cudaMalloc(&d_idx, sizeof(int32_t)) == cudaSuccess &&
+              cudaMalloc(&d_out, sizeof(int32_t)) == cudaSuccess,
+              "map_token_id: device alloc");
+        check(cudaMemcpy(d_map, h_map.data(), kMapSize * sizeof(int32_t), cudaMemcpyHostToDevice) == cudaSuccess,
+              "map_token_id: H2D map");
+        bool all_exact = true;
+        for (int32_t idx : {0, 1, 511, kMapSize - 1}) {
+            int32_t got = -1;
+            check(cudaMemcpy(d_idx, &idx, sizeof(int32_t), cudaMemcpyHostToDevice) == cudaSuccess, "map_token_id: H2D idx");
+            map_token_id(d_map, d_idx, d_out, nullptr);
+            check(cudaDeviceSynchronize() == cudaSuccess &&
+                  cudaMemcpy(&got, d_out, sizeof(int32_t), cudaMemcpyDeviceToHost) == cudaSuccess,
+                  "map_token_id: kernel + D2H");
+            if (got != h_map[static_cast<size_t>(idx)]) all_exact = false;
+        }
+        (void) cudaFree(d_map);
+        (void) cudaFree(d_idx);
+        (void) cudaFree(d_out);
+        check(all_exact, "map_token_id GPU lookup matches CPU reference exactly");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -329,6 +444,7 @@ int main() {
     test_header_and_validation(dir);
     test_forward_parity_and_blending(dir);
     test_speculative_verification_and_kv_rollback(dir);
+    test_gpu_kernels_parity();
     std::filesystem::remove_all(dir);
     std::printf("mistral5_mtp_sidecar_test: %s\n", g_failures == 0 ? "all passed" : "FAILED");
     return g_failures == 0 ? 0 : 1;
