@@ -389,6 +389,18 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
             moe_finish(w, b.moe, rows, true, w.routed, warm);
         }
         pend = {w.upd, w.routed, b.ffn.write, b.ffn.retain};
+        if (const MtpSidecarDevice* sc = m_.sidecar(); sc && sidecar_taps_ && window && segs_.empty()) {
+            for (int t = 0; t < sc->n_taps(); ++t) {
+                if (sc->tap_layer(t) == (int) bi) {
+                    // Tap stream 0's current hidden state for EAGLE-3 multi-layer fusion.
+                    for (int r = 0; r < rows; ++r) {
+                        cudaMemcpyAsync(sidecar_taps_ + ((size_t) t * kRows + (size_t) r) * E,
+                                        w.streams + (size_t) r * kStreams * E, (size_t) E * 4,
+                                        cudaMemcpyDeviceToDevice, stream_);
+                    }
+                }
+            }
+        }
     }
     if (only_block >= 0) {
         step({}, {}, 0);   // commit the pending residual before another chunk reuses the scratch

@@ -173,6 +173,24 @@ __global__ void __launch_bounds__(kThreads) mtp_concat_kernel(const float* __res
     }
 }
 
+__global__ void swiglu_mul_kernel(float* __restrict__ gate, const float* __restrict__ up, int64_t n) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const float g = gate[i];
+    gate[i] = (g / (1.0f + expf(-g))) * up[i];
+}
+
+__global__ void blend_logits_kernel(const float* __restrict__ mtp_logits, const float* __restrict__ e3_logits,
+                                    float alpha, int64_t n, float* __restrict__ out) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    out[i] = (1.0f - alpha) * mtp_logits[i] + alpha * e3_logits[i];
+}
+
+__global__ void map_token_id_kernel(const int32_t* __restrict__ map, const int32_t* __restrict__ idx, int32_t* __restrict__ out) {
+    if (threadIdx.x == 0 && blockIdx.x == 0) out[0] = map[idx[0]];
+}
+
 // ---- the DeltaProduct
 
 __global__ void gdp_conv_kernel(const float* __restrict__ proj, int64_t ld, const float* __restrict__ w,
@@ -963,6 +981,23 @@ void mtp_concat(const float* e, const float* h, const float* we, const float* wh
     if (rows <= 0) return;
     mtp_concat_kernel<<<rows, kThreads, 0, (cudaStream_t) stream>>>(e, h, we, wh, eps, width, out);
     check("mtp_concat");
+}
+
+void swiglu_mul(float* gate, const float* up, int64_t n, void* stream) {
+    if (n <= 0) return;
+    swiglu_mul_kernel<<<elems_grid(n), 256, 0, (cudaStream_t) stream>>>(gate, up, n);
+    check("swiglu_mul");
+}
+
+void blend_logits(const float* mtp_logits, const float* e3_logits, float alpha, int64_t n, float* out, void* stream) {
+    if (n <= 0) return;
+    blend_logits_kernel<<<elems_grid(n), 256, 0, (cudaStream_t) stream>>>(mtp_logits, e3_logits, alpha, n, out);
+    check("blend_logits");
+}
+
+void map_token_id(const int32_t* map, const int32_t* idx, int32_t* out, void* stream) {
+    map_token_id_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(map, idx, out);
+    check("map_token_id");
 }
 
 void gdp_conv(const float* proj, int64_t ld, const float* w, const float* state, int rows, const GdpShape& s, float* out,

@@ -66,6 +66,12 @@ void bf16_lo(const float* x, uint16_t* hi_lo, int64_t n, void* stream);
 /// out[r] = [rms(e[r]) * we | rms(h[r]) * wh]: the MTP block's input before its projection (e, h of `width` values).
 void mtp_concat(const float* e, const float* h, const float* we, const float* wh, float eps, int rows, int width,
                 float* out, void* stream);
+/// gate[i] = silu(gate[i]) * up[i] over n values (EAGLE-3 sidecar SwiGLU activation).
+void swiglu_mul(float* gate, const float* up, int64_t n, void* stream);
+/// out[i] = (1 - alpha) * mtp_logits[i] + alpha * e3_logits[i] over n values (blended MTP + EAGLE-3 logits).
+void blend_logits(const float* mtp_logits, const float* e3_logits, float alpha, int64_t n, float* out, void* stream);
+/// out[0] = map[idx[0]]: maps a draft-vocabulary argmax index back to its base token ID.
+void map_token_id(const int32_t* map, const int32_t* idx, int32_t* out, void* stream);
 
 // ---- the experts off the card: a decode window's hand-off to the host through mapped memory
 

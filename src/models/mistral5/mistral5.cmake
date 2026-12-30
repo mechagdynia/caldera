@@ -11,6 +11,7 @@ if(BASALT_BACKEND STREQUAL "CUDA")
   set_target_properties(mistral5_kernels PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})   # the indexer's block-scaled mma
 endif()
 add_library(model_mistral5 STATIC src/models/mistral5/adapter.cpp src/models/mistral5/pack.cpp src/models/mistral5/model.cpp
+  src/models/mistral5/mtp_sidecar.cpp
   src/models/mistral5/prompt.cpp src/models/mistral5/experts.cpp src/models/mistral5/peer_direct.cpp src/models/mistral5/session.cpp src/models/mistral5/session_decode.cpp
   src/models/mistral5/session_forward.cpp src/models/mistral5/session_mtp.cpp src/models/mistral5/session_batch.cpp src/models/mistral5/session_state.cpp
   src/models/mistral5/session_prompt.cpp
@@ -46,6 +47,9 @@ if(BUILD_TESTING)
   add_executable(mistral5_vision_test src/models/mistral5/vision_test.cpp)
   target_link_libraries(mistral5_vision_test PRIVATE model_mistral5)
   basalt_cpu_test(NAME mistral5_vision_test COMMAND mistral5_vision_test)
+  add_executable(mistral5_mtp_sidecar_test tests/models/mistral5/mtp_sidecar_test.cpp)
+  target_link_libraries(mistral5_mtp_sidecar_test PRIVATE model_mistral5)
+  basalt_cpu_test(NAME mistral5_mtp_sidecar_test COMMAND mistral5_mtp_sidecar_test)
   add_executable(mistral5_vision_parity src/models/mistral5/vision_parity.cpp)
   target_link_libraries(mistral5_vision_parity PRIVATE model_mistral5)
 endif()

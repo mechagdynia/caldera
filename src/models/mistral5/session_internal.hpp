@@ -253,6 +253,7 @@ private:
     // session_mtp.cpp
     bool mtp_history(Work& w, int64_t pos0, int rows, const int32_t* next, const float* h, std::string& err);
     void draft_chain(int n, int64_t keys);
+    void draft_sidecar_chain(int n, int64_t keys);
     /// The checks before a chain of `n` drafts at `pos` (its state settled to pos): the drafts it can make (0: none).
     model::Result draft_ready(int64_t pos, int& n);
     void draft_rows(int rows, int n, int64_t keys);
@@ -285,6 +286,8 @@ private:
     float* lp_ = nullptr;
     float* tap_ = nullptr;                   // [kRows][E] the last window's rows' final normed states
     float* h_last_ = nullptr;                // [E] the previous state, immediately before tap_
+    float* sidecar_taps_ = nullptr;          // [n_taps][kRows][E] optional block taps for .mtp sidecar (null when disabled)
+    float* sidecar_h_last_ = nullptr;        // [n_taps][E] settled taps for .mtp sidecar (null when disabled)
     int64_t win_pos_ = 0;                    // the last window's first position and rows (0 rows: settled)
     int win_rows_ = 0;
     int win_row0_ = 0;                       // its first row in the window it shared with other sessions

@@ -90,16 +90,26 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
                 const StreamRead read{m_.readout(), m_.output_norm(), w.hn, nullptr};
                 stream_step(w.streams, nullptr, nullptr, nullptr, nullptr, g_.max_forget, &read, 1, g_.rms_eps, n, E, stream_);
             }
-            if (!m_.mtp()) continue;
-            std::vector<int32_t> next((size_t) n);
-            for (int i = 0; i < n; ++i) next[(size_t) i] = tk ? tk[i] : g_.img_token;
-            if (p0 > 0 && mtp_next_ == p0 - 1) {   // the row before: its state is h_last_
-                cudaMemcpyAsync(ds_.w.hn, h_last_, (size_t) E * 4, cudaMemcpyDeviceToDevice, stream_);
-                if (!mtp_history(w_, p0 - 1, 1, next.data(), ds_.w.hn, err)) return false;
+            if (m_.mtp()) {
+                std::vector<int32_t> next((size_t) n);
+                for (int i = 0; i < n; ++i) next[(size_t) i] = tk ? tk[i] : g_.img_token;
+                if (p0 > 0 && mtp_next_ == p0 - 1) {   // the row before: its state is h_last_
+                    cudaMemcpyAsync(ds_.w.hn, h_last_, (size_t) E * 4, cudaMemcpyDeviceToDevice, stream_);
+                    if (!mtp_history(w_, p0 - 1, 1, next.data(), ds_.w.hn, err)) return false;
+                }
+                if (n > 1 && !mtp_history(w, p0, n - 1, next.data() + 1, w.hn, err)) return false;
+                cudaMemcpyAsync(h_last_, w.hn + (size_t) (n - 1) * E, (size_t) E * 4, cudaMemcpyDeviceToDevice, stream_);
+                mtp_next_ = p0 + n - 1;
+            } else if (m_.sidecar()) {
+                cudaMemcpyAsync(h_last_, w.hn + (size_t) (n - 1) * E, (size_t) E * 4, cudaMemcpyDeviceToDevice, stream_);
+                mtp_next_ = p0 + n - 1;
             }
-            if (n > 1 && !mtp_history(w, p0, n - 1, next.data() + 1, w.hn, err)) return false;
-            cudaMemcpyAsync(h_last_, w.hn + (size_t) (n - 1) * E, (size_t) E * 4, cudaMemcpyDeviceToDevice, stream_);
-            mtp_next_ = p0 + n - 1;
+            if (const MtpSidecarDevice* sc = m_.sidecar()) {
+                for (int t = 0; t < sc->n_taps(); ++t) {
+                    cudaMemcpyAsync(sidecar_h_last_ + (size_t) t * E, h_last_, (size_t) E * 4,
+                                    cudaMemcpyDeviceToDevice, stream_);
+                }
+            }
         }
         prompt_->use(0);
     } catch (const std::exception& e) {

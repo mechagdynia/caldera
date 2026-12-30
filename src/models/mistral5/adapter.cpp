@@ -13,6 +13,7 @@
 #include "pretok_cased.hpp"
 
 #include <algorithm>
+#include <cmath>
 
 namespace basalt::models::mistral5 {
 namespace {
@@ -77,13 +78,25 @@ public:
     model::KvFormats kv_formats() const override { return {{"fp8"}, {"int8"}}; }
     bool parse_flag(const std::string& name, model::FlagArgs& args, program::CommonOptions& o, int& code) const override {
         const model::FlagRow* row = model::find_flag(name, arch());
-        if (!row || (row->id != model::Flag::kv && row->id != model::Flag::spec && row->id != model::Flag::draft_log)) return false;
+        if (!row || (row->id != model::Flag::kv && row->id != model::Flag::spec &&
+                     row->id != model::Flag::draft_log && row->id != model::Flag::mtp_sidecar &&
+                     row->id != model::Flag::mtp_blend))
+            return false;
         model::FlagValue value;
         if (!model::read_flag(*row, arch(), args, value, code)) return true;
         if (row->id == model::Flag::kv) {
             o.kv = value.text;
         } else if (row->id == model::Flag::draft_log) {
             core::diagnostics().draft_log = value.text;
+        } else if (row->id == model::Flag::mtp_sidecar) {
+            sidecar_file() = value.text;
+        } else if (row->id == model::Flag::mtp_blend) {
+            if (!std::isfinite(value.real) || value.real < 0.0 || value.real > 1.0) {
+                basalt::log::error("basalt mistral5", "--mtp-blend needs a number in [0, 1]");
+                code = 2;
+            } else {
+                sidecar_blend() = static_cast<float>(value.real);
+            }
         } else if (value.number < 0) {
             basalt::log::error("basalt mistral5", "--spec needs a nonnegative integer");
             code = 2;

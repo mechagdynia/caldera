@@ -345,7 +345,7 @@ bool Mistral5Model::shared_init(std::string& err) {
     prompt_ = std::make_unique<PromptPath>(*this);
     if (!prompt_->init(err)) return false;
     batch_ = std::make_unique<BatchScratch>();
-    return batch_init(*batch_, geo(), batch_rows_, ctx_, slots_, mtp_, err);
+    return batch_init(*batch_, geo(), batch_rows_, ctx_, slots_, has_drafter(), err);
 }
 
 Session::~Session() {
@@ -372,6 +372,7 @@ bool Session::init(std::string& err) {
     w_ = m_.batch().solo;
     // the cells: every cache's of a position side by side in one range of the pool, backed as the conversation grows
     const bool mtp = m_.mtp() != nullptr;
+    const bool drafter = m_.has_drafter();
     std::vector<void*> at;
     cs_ = pk_.add_cells(cell_sizes(g_, m_.kv_fmt(), mtp), m_.context(), at, err);
     if (cs_ == 0) return false;
@@ -381,12 +382,12 @@ bool Session::init(std::string& err) {
         caches_[i] = SdsaCache{(uint8_t*) at[2 * i], (uint8_t*) at[2 * i + 1], m_.kv_fmt(), cs_};
     if (mtp) mtp_cache_ = SdsaCache{(uint8_t*) at[2 * caches_.size()], (uint8_t*) at[2 * caches_.size() + 1], KvFmt::Bf16, cs_};
     // the state: one fixed region, backed with the first position (its pages zeroed; settle(0) clears the states)
-    uint8_t* fixed = (uint8_t*) pk_.add_fixed(fixed_bytes(g_, mtp), err);
+    uint8_t* fixed = (uint8_t*) pk_.add_fixed(fixed_bytes(g_, drafter), err);
     if (!fixed) return false;
     Bump b{fixed, 0};
     Own o;
     lay_own(o, g_, b);
-    if (mtp) {
+    if (drafter) {
         const Drafts& d = m_.batch().draft;
         ds_.w = d.w, ds_.hin = d.hin, ds_.cat = d.cat, ds_.x = d.x, ds_.res = d.res, ds_.logits = d.logits, ds_.lp_scr = d.lp_scr, ds_.screen = d.screen;
         lay_draft_own(ds_, b);
@@ -402,7 +403,7 @@ bool Session::init(std::string& err) {
     pinned_.push_back(h);
     io_h_ = (int32_t*) h;
     pick_h_ = io_h_ + (size_t) kStage * 2 * kRows;
-    if (m_.mtp()) {
+    if (drafter) {
         if (cudaHostAlloc(&h, 64 * 4 + (size_t) kMaxDrafts * bk::kLogprobStride * 4, cudaHostAllocDefault) != cudaSuccess) {
             err = "cannot pin the drafter's staging";
             return false;
@@ -410,6 +411,16 @@ bool Session::init(std::string& err) {
         pinned_.push_back(h);
         ds_.io_h = (int32_t*) h;
         ds_.lp_h = (float*) h + 64;
+    }
+    if (const MtpSidecarDevice* sc = m_.sidecar()) {
+        bool sc_ok = true;
+        sidecar_h_last_ = (float*) alloc((size_t) sc->n_taps() * (size_t) g_.n_embd * 4, sc_ok);
+        if (sc->needs_block_taps())
+            sidecar_taps_ = (float*) alloc((size_t) sc->n_taps() * (size_t) kRows * (size_t) g_.n_embd * 4, sc_ok);
+        if (!sc_ok) {
+            err = "out of device memory for the .mtp sidecar taps";
+            return false;
+        }
     }
     draws_.init(g_.n_vocab, [this](size_t bytes) {
         bool k = true;
@@ -472,6 +483,18 @@ bool Session::settle(int64_t pos, std::string& err) {
         }
         cudaMemcpyAsync(h_last_, tap_ + (size_t) (n - 1) * g_.n_embd, (size_t) g_.n_embd * 4, cudaMemcpyDeviceToDevice, stream_);
         mtp_next_ = to;
+    } else if (m_.sidecar()) {
+        cudaMemcpyAsync(h_last_, tap_ + (size_t) (n - 1) * g_.n_embd, (size_t) g_.n_embd * 4, cudaMemcpyDeviceToDevice, stream_);
+        mtp_next_ = win_pos_ + n - 1;
+    }
+    if (const MtpSidecarDevice* sc = m_.sidecar()) {
+        for (int t = 0; t < sc->n_taps(); ++t) {
+            const float* src = (sc->tap_layer(t) >= 0 && sidecar_taps_)
+                                   ? sidecar_taps_ + ((size_t) t * kRows + (size_t) (n - 1)) * g_.n_embd
+                                   : h_last_;
+            cudaMemcpyAsync(sidecar_h_last_ + (size_t) t * g_.n_embd, src, (size_t) g_.n_embd * 4,
+                            cudaMemcpyDeviceToDevice, stream_);
+        }
     }
     win_pos_ = pos;
     win_rows_ = 0;

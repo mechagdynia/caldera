@@ -92,6 +92,16 @@ std::string& draft_vocab_file() {
     return path;
 }
 
+std::string& sidecar_file() {
+    static std::string path;
+    return path;
+}
+
+float& sidecar_blend() {
+    static float alpha = -1.0f;
+    return alpha;
+}
+
 // The MTP head's tokens: --draft-vocab, else the shipped list (one for another vocabulary is skipped); `none` or no list
 // leaves the whole head. The list's leading multiple of 16 tokens (the most used first) get their rows on the card, gathered
 // from the head at attach.
@@ -376,6 +386,18 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
             return fail("the draft head's 2-bit copy: " + std::to_string(basalt::kernels::mx_screen_bytes((int) E, dv) >> 20) + " MiB");
         basalt::log::info("basalt mistral5", "draft head: a 2-bit copy of its %lld rows, %.0f MiB", (long long) dv,
                           (double) basalt::kernels::mx_screen_bytes((int) E, dv) / (1 << 20));
+    }
+    // optional external .mtp sidecar (EAGLE-3 / blended MTP + EAGLE-3): zero allocations when disabled or --spec < 2
+    if (!sidecar_file().empty() && req.spec >= 2) {
+        auto sc = std::make_unique<MtpSidecarDevice>();
+        if (!sc->load(sidecar_file(), (int) E, (int) V, (int) g.blocks.size(), sidecar_blend(), err))
+            return fail("mtp sidecar: " + err);
+        const int sc_drafts = std::min({req.spec - 1, sc->max_depth(), kMaxDrafts});
+        drafts_ = mtp_ ? std::min(drafts_, sc_drafts) : sc_drafts;
+        basalt::log::info("basalt mistral5", "mtp sidecar: %s (%.1f MiB VRAM, %d taps, drafts %d, %s alpha=%.2f)",
+                          sidecar_file().c_str(), (double) sc->vram_bytes() / (double) kMiB, sc->n_taps(), drafts_,
+                          mtp_ ? "blended MTP+EAGLE-3" : "EAGLE-3", (double) sc->blend_alpha());
+        sidecar_ = std::move(sc);
     }
     if (!std::isfinite(g.clamp) || g.clamp <= 0.f || g.n_expert <= 0 || g.n_latent <= 0 || g.n_ff_exp <= 0)
         return fail("invalid MXFP4 expert geometry or activation clamp");
