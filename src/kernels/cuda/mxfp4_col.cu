@@ -144,7 +144,7 @@ __global__ void __launch_bounds__(kWaves * 32) mxfp4_down_col_kernel(const unsig
         const int n = e + 1 < e1 ? 2 : 1;
         if (n == 2) entries<2>(w, hq, e, wave, lane, part);
         else entries<1>(w, hq, e, wave, lane, part);
-        __syncthreads();
+        basalt_lds_barrier();
         const int t = tid / kColStripe, r = tid % kColStripe;   // 256 threads: a token and a row each
         if (t < n) {
             float s[kWaves];
@@ -156,7 +156,7 @@ __global__ void __launch_bounds__(kWaves * 32) mxfp4_down_col_kernel(const unsig
                 for (int j = 0; j < k; ++j) s[j] += s[j + k];
             out[(size_t) ent_dst[e + t] * kRowsK + r0 + r] = s[0];
         }
-        __syncthreads();
+        basalt_lds_barrier();
     }
 #else
     (void) grp_ptr;

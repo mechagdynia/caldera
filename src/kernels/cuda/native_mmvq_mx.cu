@@ -13,7 +13,7 @@
 #include "basalt/kernels/pdl.hpp"
 #include "mx_mma.cuh"
 
-#include <cuda_runtime.h>
+#include "basalt/gpu/runtime.hpp"
 
 #include <atomic>
 #include <cstdint>
@@ -273,7 +273,7 @@ __device__ __forceinline__ void mx_mmvq_stage(const uint8_t* __restrict__ w_base
 #pragma unroll
     for (int ct = 0; ct < CT; ++ct) {
         if (ct > 0 && col0 + 8 * ct >= ncols) break;   // block-uniform
-        if (ct > 0) __syncthreads();
+        if (ct > 0) basalt_lds_barrier();
 #pragma unroll
         for (int q = 0; q < kQ; ++q) {
             const int col = 2 * t + (q & 1), row = 8 * (q >> 1) + g;
@@ -289,7 +289,7 @@ __device__ __forceinline__ void mx_mmvq_stage(const uint8_t* __restrict__ w_base
             }
             s_part[(col * RPB + row) * (WPB + 1) + wp_hi * 8 + wp_lo] = val;
         }
-        __syncthreads();
+        basalt_lds_barrier();
         for (int idx = tid; idx < 8 * RPB; idx += kThreads) {
             const int row = idx & (RPB - 1), col = idx / RPB;
             if (col0 + 8 * ct + col >= ncols) continue;

@@ -214,6 +214,49 @@ __global__ void gdp_conv_kernel(const float* __restrict__ proj, int64_t ld, cons
     out[(size_t) r * cols + c] = acc / (1.0f + expf(-acc));
 }
 
+// 16-byte/lane channel-block widened conv1d for aligned, 4-divisible channel widths and row pitches:
+// defeats power-of-two pitch DRAM channel aliasing on RDNA4 while keeping bit-identical per-channel FMA order.
+__global__ void gdp_conv_vec4_kernel(const float* __restrict__ proj, int64_t ld, const float* __restrict__ w,
+                                     const float* __restrict__ state, int rows, int cols, int taps,
+                                     float* __restrict__ out, float* __restrict__ in_copy) {
+    bk::pdl_wait();
+    const int c4 = blockIdx.x * blockDim.x + threadIdx.x;
+    const int c0 = c4 << 2;
+    const int r = blockIdx.y;
+    if (c0 >= cols) return;
+    if (c0 + 3 < cols) {
+        float acc0 = 0.f, acc1 = 0.f, acc2 = 0.f, acc3 = 0.f;
+        const float* w0 = w + (size_t) c0 * taps;
+        const float* w1 = w0 + taps;
+        const float* w2 = w1 + taps;
+        const float* w3 = w2 + taps;
+        for (int j = 0; j < taps; ++j) {
+            const int t = r - (taps - 1) + j;
+            const float4 x = *reinterpret_cast<const float4*>(
+                t >= 0 ? (proj + (size_t) t * ld + c0) : (state + (size_t) (taps - 1 + t) * cols + c0));
+            acc0 += w0[j] * x.x;
+            acc1 += w1[j] * x.y;
+            acc2 += w2[j] * x.z;
+            acc3 += w3[j] * x.w;
+            if (in_copy && j == taps - 1) *reinterpret_cast<float4*>(in_copy + (size_t) r * cols + c0) = x;
+        }
+        *reinterpret_cast<float4*>(out + (size_t) r * cols + c0) = make_float4(
+            acc0 / (1.0f + expf(-acc0)), acc1 / (1.0f + expf(-acc1)),
+            acc2 / (1.0f + expf(-acc2)), acc3 / (1.0f + expf(-acc3)));
+    } else {
+        for (int c = c0; c < cols; ++c) {
+            float acc = 0.f;
+            for (int j = 0; j < taps; ++j) {
+                const int t = r - (taps - 1) + j;
+                const float x = t >= 0 ? proj[(size_t) t * ld + c] : state[(size_t) (taps - 1 + t) * cols + c];
+                acc += w[(size_t) c * taps + j] * x;
+                if (in_copy && j == taps - 1) in_copy[(size_t) r * cols + c] = x;
+            }
+            out[(size_t) r * cols + c] = acc / (1.0f + expf(-acc));
+        }
+    }
+}
+
 // Thread per (channel, layer): the layer's last taps - 1 inputs after `rows` more rows (before the call: the state's).
 __global__ void gdp_conv_commit_kernel(const float* __restrict__ in, int64_t ld, int64_t in_stride, float* __restrict__ state,
                                        int64_t state_stride, int rows, int cols, int taps) {
@@ -1009,8 +1052,19 @@ void gdp_conv(const float* proj, int64_t ld, const float* w, const float* state,
     if (rows <= 0) return;
     if (s.conv < 2 || s.conv > 9) throw std::runtime_error("mistral5 gdp_conv: 2 to 9 taps");
     const int cols = s.conv_cols();
-    bk::launch_pdl(gdp_conv_kernel, dim3((unsigned) ((cols + 255) / 256), (unsigned) rows), dim3(256), 0,
-        (cudaStream_t) stream, proj, ld, w, state, rows, cols, s.conv, out, in_copy);
+    const bool aligned16 = (cols & 3) == 0 && (ld & 3) == 0 &&
+                           (reinterpret_cast<uintptr_t>(proj) & 15u) == 0 &&
+                           (reinterpret_cast<uintptr_t>(state) & 15u) == 0 &&
+                           (reinterpret_cast<uintptr_t>(out) & 15u) == 0 &&
+                           (!in_copy || (reinterpret_cast<uintptr_t>(in_copy) & 15u) == 0);
+    if (aligned16) {
+        const int cols4 = cols >> 2;
+        bk::launch_pdl(gdp_conv_vec4_kernel, dim3((unsigned) ((cols4 + 255) / 256), (unsigned) rows), dim3(256), 0,
+            (cudaStream_t) stream, proj, ld, w, state, rows, cols, s.conv, out, in_copy);
+    } else {
+        bk::launch_pdl(gdp_conv_kernel, dim3((unsigned) ((cols + 255) / 256), (unsigned) rows), dim3(256), 0,
+            (cudaStream_t) stream, proj, ld, w, state, rows, cols, s.conv, out, in_copy);
+    }
     check("gdp_conv");
 }
 

@@ -388,7 +388,7 @@ __global__ __launch_bounds__(128, 4) void moe_mxfp8_run_wmma_kernel(Product p) {
         load_w(wr, 0);
         store_mx_tile_64_swz(sa, ar, a_valid, tid);
         store_mx_tile_64_swz(sw, wr, w_valid, tid);
-        __syncthreads();
+        basalt_lds_barrier();
     }
 
     if constexpr (Swiglu) {
@@ -430,10 +430,10 @@ __global__ __launch_bounds__(128, 4) void moe_mxfp8_run_wmma_kernel(Product p) {
 #endif
             }
             if (sb + 1 < n_sub64) {
-                __syncthreads();
+                basalt_lds_barrier();
                 store_mx_tile_64_swz(sa, ar, a_valid, tid);
                 store_mx_tile_64_swz(sw, wr, w_valid, tid);
-                __syncthreads();
+                basalt_lds_barrier();
             }
         }
         const int d_col = lane & 15;
@@ -540,10 +540,10 @@ __global__ __launch_bounds__(128, 4) void moe_mxfp8_run_wmma_kernel(Product p) {
 #endif
             }
             if (sb + 1 < n_sub64) {
-                __syncthreads();
+                basalt_lds_barrier();
                 store_mx_tile_64_swz(sa, ar, a_valid, tid);
                 store_mx_tile_64_swz(sw, wr, w_valid, tid);
-                __syncthreads();
+                basalt_lds_barrier();
             }
         }
 #pragma unroll
@@ -641,13 +641,15 @@ __global__ __launch_bounds__(256, 2) void moe_mxfp8_run_wmma_gfx12_kernel(Produc
                           ? (p.ids ? p.ids[row_base + tid] : (row_base + tid))
                           : -1;
     }
-    __syncthreads();
+    basalt_lds_barrier();
 
     // Load coordinates for this thread (256 threads = 64 rows x 4 uint4s)
     const int a_lr  = tid >> 2;  // 0..63
     const int q4    = tid & 3;   // 0..3
     const int sb_th = q4 >> 1;   // 0..1
     const int32_t arow = s_arow[a_lr];
+    const uint8_t* const a_row_ptr  = (arow >= 0) ? (a_codes  + (int64_t) arow * p.w_cols) : nullptr;
+    const uint8_t* const as_row_ptr = (arow >= 0) ? (a_scales + (int64_t) arow * nb)       : nullptr;
 
     int64_t w_row0, w_row1;
     bool w_ok0, w_ok1;
@@ -667,17 +669,19 @@ __global__ __launch_bounds__(256, 2) void moe_mxfp8_run_wmma_gfx12_kernel(Produc
     MXGBytePtr wp1 = w_ok1 ? (w + w_row1 * row_bytes) : nullptr;
 
     auto prefetch_step = [&](int64_t sb, uint4& pa, float& pas, uint4& pw0, float& pws0, uint4& pw1, float& pws1) {
-        if (arow >= 0) {
-            pa = *reinterpret_cast<const uint4*>(a_codes + (int64_t) arow * p.w_cols + sb * 64 + q4 * 16);
-            if ((q4 & 1) == 0) pas = ue8m0_to_f32(a_scales[(int64_t) arow * nb + sb * 2 + sb_th]);
+        const uint32_t a_off  = (uint32_t) (sb * 64 + q4 * 16);
+        const uint32_t as_off = (uint32_t) (sb * 2 + sb_th);
+        if (a_row_ptr) {
+            pa = *reinterpret_cast<const uint4*>(a_row_ptr + a_off);
+            if ((q4 & 1) == 0) pas = ue8m0_to_f32(as_row_ptr[as_off]);
         } else {
             pa = make_uint4(0u, 0u, 0u, 0u);
             pas = 0.0f;
         }
-        const int64_t blk_off = (sb >> 1) * 132;
-        const int64_t half_k  = sb & 1;
-        const int64_t q_off   = blk_off + 4 + half_k * 64 + q4 * 16;
-        const int64_t s_off   = blk_off + half_k * 2 + sb_th;
+        const uint32_t blk_off = (uint32_t) ((sb >> 1) * 132);
+        const uint32_t half_k  = (uint32_t) (sb & 1);
+        const uint32_t q_off   = blk_off + 4u + half_k * 64u + (uint32_t) (q4 * 16);
+        const uint32_t s_off   = blk_off + half_k * 2u + (uint32_t) sb_th;
         if (wp0) {
             MXGU32Ptr qp = reinterpret_cast<MXGU32Ptr>(wp0 + q_off);
             pw0 = make_uint4(qp[0], qp[1], qp[2], qp[3]);
@@ -720,7 +724,7 @@ __global__ __launch_bounds__(256, 2) void moe_mxfp8_run_wmma_gfx12_kernel(Produc
     if (n_sub64 > 0) {
         prefetch_step(0, pa, pas, pw0, pws0, pw1, pws1);
         store_stage(pa, pas, pw0, pws0, pw1, pws1);
-        __syncthreads();
+        basalt_lds_barrier();
     }
 
     for (int64_t sb = 0; sb < n_sub64; ++sb) {
@@ -773,9 +777,9 @@ __global__ __launch_bounds__(256, 2) void moe_mxfp8_run_wmma_gfx12_kernel(Produc
         }
 
         if (sb + 1 < n_sub64) {
-            __syncthreads();
+            basalt_lds_barrier();
             store_stage(pa, pas, pw0, pws0, pw1, pws1);
-            __syncthreads();
+            basalt_lds_barrier();
         }
     }
 
@@ -783,7 +787,7 @@ __global__ __launch_bounds__(256, 2) void moe_mxfp8_run_wmma_gfx12_kernel(Produc
         const int64_t oc = n0 + wn * 16 + d_col;
         if (p.dst_mx_act) {
             float vs[2][8];
-            __syncthreads();
+            basalt_lds_barrier();
             auto* s_amax = reinterpret_cast<float (*)[4]>(&sa[0][0]);
 #pragma unroll
             for (int mi = 0; mi < 2; ++mi) {
@@ -800,7 +804,7 @@ __global__ __launch_bounds__(256, 2) void moe_mxfp8_run_wmma_gfx12_kernel(Produc
                     if (d_col == 0) s_amax[lr][wn] = amax16;
                 }
             }
-            __syncthreads();
+            basalt_lds_barrier();
             auto* mx_codes = static_cast<uint8_t*>(p.dst_mx_act);
             auto* mx_scales = mx_codes + scale_off(p.dst_mx_rows, out_cols);
             const int64_t mx_nb = out_cols / 32;
@@ -923,7 +927,7 @@ __global__ __launch_bounds__(256, 2) void moe_mxfp8_run_wmma_gfx12_128_kernel(Pr
                           ? (p.ids ? p.ids[row_base + tid] : (row_base + tid))
                           : -1;
     }
-    __syncthreads();
+    basalt_lds_barrier();
 
     const int a_lr0 = tid >> 2;        // 0..63
     const int a_lr1 = 64 + a_lr0;      // 64..127
@@ -931,6 +935,10 @@ __global__ __launch_bounds__(256, 2) void moe_mxfp8_run_wmma_gfx12_128_kernel(Pr
     const int sb_th = q4 >> 1;         // 0..1
     const int32_t arow0 = s_arow[a_lr0];
     const int32_t arow1 = s_arow[a_lr1];
+    const uint8_t* const a_row0_ptr  = (arow0 >= 0) ? (a_codes  + (int64_t) arow0 * p.w_cols) : nullptr;
+    const uint8_t* const as_row0_ptr = (arow0 >= 0) ? (a_scales + (int64_t) arow0 * nb)       : nullptr;
+    const uint8_t* const a_row1_ptr  = (arow1 >= 0) ? (a_codes  + (int64_t) arow1 * p.w_cols) : nullptr;
+    const uint8_t* const as_row1_ptr = (arow1 >= 0) ? (a_scales + (int64_t) arow1 * nb)       : nullptr;
 
     int64_t w_row0, w_row1;
     bool w_ok0, w_ok1;
@@ -951,24 +959,26 @@ __global__ __launch_bounds__(256, 2) void moe_mxfp8_run_wmma_gfx12_128_kernel(Pr
 
     auto prefetch_step = [&](int64_t sb, uint4& pa0, float& pas0, uint4& pa1, float& pas1,
                              uint4& pw0, float& pws0, uint4& pw1, float& pws1) {
-        if (arow0 >= 0) {
-            pa0 = *reinterpret_cast<const uint4*>(a_codes + (int64_t) arow0 * p.w_cols + sb * 64 + q4 * 16);
-            if ((q4 & 1) == 0) pas0 = ue8m0_to_f32(a_scales[(int64_t) arow0 * nb + sb * 2 + sb_th]);
+        const uint32_t a_off  = (uint32_t) (sb * 64 + q4 * 16);
+        const uint32_t as_off = (uint32_t) (sb * 2 + sb_th);
+        if (a_row0_ptr) {
+            pa0 = *reinterpret_cast<const uint4*>(a_row0_ptr + a_off);
+            if ((q4 & 1) == 0) pas0 = ue8m0_to_f32(as_row0_ptr[as_off]);
         } else {
             pa0 = make_uint4(0u, 0u, 0u, 0u);
             pas0 = 0.0f;
         }
-        if (arow1 >= 0) {
-            pa1 = *reinterpret_cast<const uint4*>(a_codes + (int64_t) arow1 * p.w_cols + sb * 64 + q4 * 16);
-            if ((q4 & 1) == 0) pas1 = ue8m0_to_f32(a_scales[(int64_t) arow1 * nb + sb * 2 + sb_th]);
+        if (a_row1_ptr) {
+            pa1 = *reinterpret_cast<const uint4*>(a_row1_ptr + a_off);
+            if ((q4 & 1) == 0) pas1 = ue8m0_to_f32(as_row1_ptr[as_off]);
         } else {
             pa1 = make_uint4(0u, 0u, 0u, 0u);
             pas1 = 0.0f;
         }
-        const int64_t blk_off = (sb >> 1) * 132;
-        const int64_t half_k  = sb & 1;
-        const int64_t q_off   = blk_off + 4 + half_k * 64 + q4 * 16;
-        const int64_t s_off   = blk_off + half_k * 2 + sb_th;
+        const uint32_t blk_off = (uint32_t) ((sb >> 1) * 132);
+        const uint32_t half_k  = (uint32_t) (sb & 1);
+        const uint32_t q_off   = blk_off + 4u + half_k * 64u + (uint32_t) (q4 * 16);
+        const uint32_t s_off   = blk_off + half_k * 2u + (uint32_t) sb_th;
         if (wp0) {
             MXGU32Ptr qp = reinterpret_cast<MXGU32Ptr>(wp0 + q_off);
             pw0 = make_uint4(qp[0], qp[1], qp[2], qp[3]);
@@ -1015,7 +1025,7 @@ __global__ __launch_bounds__(256, 2) void moe_mxfp8_run_wmma_gfx12_128_kernel(Pr
 
     for (int64_t sb = 0; sb < n_sub64; ++sb) {
         store_tile(pa0, pas0, pa1, pas1, pw0, pws0, pw1, pws1);
-        __syncthreads();
+        basalt_lds_barrier();
         if (sb + 1 < n_sub64) {
             prefetch_step(sb + 1, pa0, pas0, pa1, pas1, pw0, pws0, pw1, pws1);
         }
@@ -1056,7 +1066,7 @@ __global__ __launch_bounds__(256, 2) void moe_mxfp8_run_wmma_gfx12_128_kernel(Pr
                 __builtin_amdgcn_sched_barrier(0);
             }
         }
-        if (sb + 1 < n_sub64) __syncthreads();
+        if (sb + 1 < n_sub64) basalt_lds_barrier();
     }
 
     if constexpr (Swiglu) {
@@ -1190,7 +1200,7 @@ __global__ __launch_bounds__(256, 2) void moe_mxfp8_run_wmma_gfx11_128_kernel(Pr
                           ? (p.ids ? p.ids[row_base + tid] : (row_base + tid))
                           : -1;
     }
-    __syncthreads();
+    basalt_lds_barrier();
 
     const int a_lr0 = tid >> 2;
     const int a_lr1 = 64 + a_lr0;
@@ -1275,7 +1285,7 @@ __global__ __launch_bounds__(256, 2) void moe_mxfp8_run_wmma_gfx11_128_kernel(Pr
         store_scaled_bf16(sa[a_lr0], pa0, sa_sc);
         store_scaled_bf16(sw[a_lr0], pw0, sw_sc0);
         store_scaled_bf16(sw[a_lr1], pw1, sw_sc1);
-        __syncthreads();
+        basalt_lds_barrier();
         if (sb + 1 < n_sub64) {
             prefetch_step(sb + 1, pa0, sa_sc, pw0, sw_sc0, pw1, sw_sc1);
         }
@@ -1302,14 +1312,14 @@ __global__ __launch_bounds__(256, 2) void moe_mxfp8_run_wmma_gfx11_128_kernel(Pr
             acc[0][1] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a0, b1, acc[0][1]);
             acc[1][1] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a1, b1, acc[1][1]);
         }
-        if (sb + 1 < n_sub64) __syncthreads();
+        if (sb + 1 < n_sub64) basalt_lds_barrier();
     }
 
     if constexpr (Swiglu) {
         if (p.dst_mx_act) {
             // Note: wn=0,1 share [n0, n0+32) and wn=2,3 share [n0+32, n0+64) for 32-col MXFP8 scale blocks.
             // Store SwiGLU values into sw as float[64][64] so each row's 32-col block can be quantized cleanly.
-            __syncthreads();
+            basalt_lds_barrier();
             float(*s_out)[64] = reinterpret_cast<float(*)[64]>(sw);
             const int64_t oc_local = wn * 16 + d_col;
             if (n0 + oc_local < out_cols) {
@@ -1325,7 +1335,7 @@ __global__ __launch_bounds__(256, 2) void moe_mxfp8_run_wmma_gfx11_128_kernel(Pr
                     }
                 }
             }
-            __syncthreads();
+            basalt_lds_barrier();
             auto* mx_codes = static_cast<uint8_t*>(p.dst_mx_act);
             auto* mx_scales = mx_codes + scale_off(p.dst_mx_rows, out_cols);
             const int64_t mx_nb = out_cols / 32;
@@ -1469,7 +1479,7 @@ __global__ __launch_bounds__(128) void moe_mx_run_wmma_gfx12_kernel(Product p) {
                 pws[k] = ue8m0_to_f32(cell[tid]);
 #pragma unroll
                 for (int dc = 0; dc < 4; ++dc)
-                    col_w[k][dc] = *reinterpret_cast<GU32>(cell + 128 + (size_t) (c0 + dc) * 64 + (size_t) j0);
+                    col_w[k][dc] = *reinterpret_cast<GU32>(cell + (uint32_t) (128 + (c0 + dc) * 64 + j0));
             }
         } else if constexpr (W4) {
 #pragma unroll
@@ -1530,7 +1540,7 @@ __global__ __launch_bounds__(128) void moe_mx_run_wmma_gfx12_kernel(Product p) {
     float acc[2][2][8] = {};
     fetch(0);
     store();
-    __syncthreads();
+    basalt_lds_barrier();
     for (int64_t s = 0; s < steps; ++s) {
         if (s + 1 < steps) fetch(s + 1);
 #pragma unroll
@@ -1558,9 +1568,9 @@ __global__ __launch_bounds__(128) void moe_mx_run_wmma_gfx12_kernel(Product p) {
             }
         }
         if (s + 1 < steps) {
-            __syncthreads();
+            basalt_lds_barrier();
             store();
-            __syncthreads();
+            basalt_lds_barrier();
         }
     }
 
@@ -1782,7 +1792,7 @@ __global__ __launch_bounds__(256, 2) void moe_mxfp8_run_tile16_kernel(Product p)
     };
     load(0);
     store();
-    __syncthreads();
+    basalt_lds_barrier();
     const int wm = warp >> 1, wn = warp & 1, ma = wm * 32 + l_row, wb = wn * 64 + l_row;
     const bool work = ALL || wm * 32 < tile_rows, both = ALL || wm * 32 + 16 < tile_rows;
     v8f32 acc[2][4] = {};
@@ -1808,9 +1818,9 @@ __global__ __launch_bounds__(256, 2) void moe_mxfp8_run_tile16_kernel(Product p)
             }
         }
         if (sb + 1 < n_sub64) {
-            __syncthreads();
+            basalt_lds_barrier();
             store();
-            __syncthreads();
+            basalt_lds_barrier();
         }
     }
     if (!work) return;
@@ -1973,7 +1983,7 @@ __device__ __forceinline__ void w4_wmma_gfx1101(const Product& p,
         const float v = fmaxf(p.relu2_cap * tanhf(acc[i] / p.relu2_cap), 0.0f);
         sq[r][col - col0] = v * v;
     }
-    __syncthreads();
+    basalt_lds_barrier();
     auto* qc = static_cast<uint8_t*>(p.relu2_act);
     auto* qs = qc + scale_off(p.relu2_rows, p.w_rows);
     for (int r = tid / N; r < rows; r += 2) {
@@ -2050,7 +2060,7 @@ __global__ __launch_bounds__(256, 2) void w4_fast_gfx1030_kernel(Product p) {
     const int64_t nb = p.w_cols / 32;
     const int trow = tid >> 4, tc4 = tid & 15;
     float acc[4] = {};
-    __syncthreads();   // lutf ready (the early returns above are block-uniform)
+    basalt_lds_barrier();   // lutf ready (the early returns above are block-uniform)
     for (int64_t g = 0; g < nb; ++g) {
         // Stage activation codes of this group, dequantized to FP32 in LDS.
         {
@@ -2100,7 +2110,7 @@ __global__ __launch_bounds__(256, 2) void w4_fast_gfx1030_kernel(Product p) {
             if (tid < kW4FastCols)
                 wsc[tid] = ue8m0_to_f32(wbase[(size_t) (col0 + tid) * row_bytes + b128 * 132 + sub]);
         }
-        __syncthreads();
+        basalt_lds_barrier();
         float sub[4] = {};
         const float a_scale = asc[trow];
         for (int k = 0; k < kW4FastGroup; ++k) {
@@ -2110,7 +2120,7 @@ __global__ __launch_bounds__(256, 2) void w4_fast_gfx1030_kernel(Product p) {
         }
 #pragma unroll
         for (int c = 0; c < 4; ++c) acc[c] = fmaf(sub[c], a_scale * wsc[tc4 * 4 + c], acc[c]);
-        __syncthreads();
+        basalt_lds_barrier();
     }
     if (p.relu2_act) {
         const float cap = p.relu2_cap;
@@ -2119,7 +2129,7 @@ __global__ __launch_bounds__(256, 2) void w4_fast_gfx1030_kernel(Product p) {
             const float v = fmaxf(cap * tanhf(acc[c] / cap), 0.0f);
             st[trow][tc4 * 4 + c] = v * v;
         }
-        __syncthreads();
+        basalt_lds_barrier();
         auto* qc = static_cast<uint8_t*>(p.relu2_act);
         auto* qs = qc + scale_off(p.relu2_rows, p.w_rows);
         constexpr int kGroups = kW4FastCols / 32;   // MXFP8 scale groups per row tile
@@ -2201,7 +2211,7 @@ __global__ __launch_bounds__(256, 2) void w4_big_gfx1030_kernel(Product p) {
     const int64_t nb = p.w_cols / 32;
     const int rb = (tid >> 5) * 4, cb = (tid & 31) * 4;
     float acc[4][4] = {};
-    __syncthreads();   // lutf ready (the early returns above are block-uniform)
+    basalt_lds_barrier();   // lutf ready (the early returns above are block-uniform)
     for (int64_t g = 0; g < nb; ++g) {
         // Stage activation codes of this group, dequantized to FP32 in LDS.
         {
@@ -2254,7 +2264,7 @@ __global__ __launch_bounds__(256, 2) void w4_big_gfx1030_kernel(Product p) {
             if (tid < kW4BigCols)
                 wsc[tid] = ue8m0_to_f32(wbase[(size_t) (col0 + tid) * row_bytes + b128 * 132 + sub]);
         }
-        __syncthreads();
+        basalt_lds_barrier();
         float sub[4][4] = {};
         for (int k = 0; k < kW4BigGroup; ++k) {
             const float a0 = sa[rb][k], a1 = sa[rb + 1][k], a2 = sa[rb + 2][k], a3 = sa[rb + 3][k];
@@ -2274,7 +2284,7 @@ __global__ __launch_bounds__(256, 2) void w4_big_gfx1030_kernel(Product p) {
 #pragma unroll
             for (int c = 0; c < 4; ++c) acc[r][c] = fmaf(sub[r][c], as * wsc[cb + c], acc[r][c]);
         }
-        __syncthreads();
+        basalt_lds_barrier();
     }
     if (p.relu2_act) {
         const float cap = p.relu2_cap;
@@ -2285,7 +2295,7 @@ __global__ __launch_bounds__(256, 2) void w4_big_gfx1030_kernel(Product p) {
                 const float v = fmaxf(cap * tanhf(acc[r][c] / cap), 0.0f);
                 sh.stbuf[rb + r][cb + c] = v * v;
             }
-        __syncthreads();
+        basalt_lds_barrier();
         auto* qc = static_cast<uint8_t*>(p.relu2_act);
         auto* qs = qc + scale_off(p.relu2_rows, p.w_rows);
         constexpr int kGroups = kW4BigCols / 32;

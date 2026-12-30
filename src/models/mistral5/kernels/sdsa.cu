@@ -7,7 +7,7 @@
 #include "sdsa_topk.cuh"
 
 #include <cuda_fp8.h>
-#include <cuda_runtime.h>
+#include "basalt/gpu/runtime.hpp"
 
 #include <string_view>
 #if defined(__HIPCC__)
@@ -232,7 +232,7 @@ __device__ void idx_scores_wide_stage(const float* __restrict__ qf, const float*
     __shared__ __align__(16) uint8_t sa[kScoreRows * kIdxHeads][kScoreLd];
     __shared__ __align__(16) uint8_t sb[kScoreKeys][kScoreLd];
     __shared__ float sks[kScoreKeys];
-    __syncthreads();
+    basalt_lds_barrier();
     if (key0 >= s_n) return;
     uint32_t kw[kKeyTileLoads<kScoreKeys, kScoreWarps * 32>];
     key_tile_load<kScoreKeys, kScoreWarps * 32>(kw, idx, cs, key0, s_n);
@@ -247,7 +247,7 @@ __device__ void idx_scores_wide_stage(const float* __restrict__ qf, const float*
         *reinterpret_cast<uint32_t*>(&sa[ar][4 * c]) = w;
     }
     key_tile_store<kScoreKeys, kScoreWarps * 32>(kw, sb, sks);
-    __syncthreads();
+    basalt_lds_barrier();
     const int g = lane >> 2, t = lane & 3;
     float acc[kScoreKeys / 8][4] = {};
 #pragma unroll
@@ -307,7 +307,7 @@ __device__ void idx_scores_wide_stage_gfx1030(const float* __restrict__ qf, cons
     __shared__ __align__(16) uint16_t sa[kScoreRowsGfx1030 * kIdxHeads][kIdxDim + 4];
     __shared__ __align__(16) float sb[kWideKeys][kIdxDim + 4];   // FP32 staging (132-float stride: float4 chunks stay 16B aligned)
     __shared__ float sks[kWideKeys];
-    __syncthreads();
+    basalt_lds_barrier();
     if (key0 >= s_n) return;
     for (int i = tid; i < kScoreRowsGfx1030 * kIdxHeads * (kIdxDim / 4); i += kScoreWarpsGfx1030 * 32) {
         const int ar = i / (kIdxDim / 4), c = i % (kIdxDim / 4);
@@ -337,7 +337,7 @@ __device__ void idx_scores_wide_stage_gfx1030(const float* __restrict__ qf, cons
             }
         }
     }
-    __syncthreads();
+    basalt_lds_barrier();
     // Two A rows x 20 keys per thread: float4 key-tile loads over 4-wide d chunks (one vector load
     // serves 8 FMAs) and packed uint32 A loads; per-output accumulation order (d ascending) is
     // unchanged, so scores stay bit-identical to the scalar mapping.
@@ -368,14 +368,14 @@ __device__ void idx_scores_wide_stage_gfx1030(const float* __restrict__ qf, cons
             acc1[kk] = fmaf(a1v[3], w.w, acc1[kk]);
         }
     }
-    __syncthreads();   // sb is dead; its storage becomes the [Arow][key] partials below
+    basalt_lds_barrier();   // sb is dead; its storage becomes the [Arow][key] partials below
     float* part = &sb[0][0];
 #pragma unroll
     for (int kk = 0; kk < kWideKeys / 4; ++kk) {
         part[(2 * ag2) * kWideKeys + kbase + kk] = acc0[kk];
         part[(2 * ag2 + 1) * kWideKeys + kbase + kk] = acc1[kk];
     }
-    __syncthreads();
+    basalt_lds_barrier();
     if (tid < kScoreRowsGfx1030 * 4) {
         const int tok = tid >> 2, kq = tid & 3;
         const int r = r0 + tok;
@@ -441,7 +441,7 @@ __device__ void idx_scores_decode_stage(const float* __restrict__ qf, const floa
     __shared__ __align__(16) uint8_t sa[kDecScoreRows * kIdxHeads][kScoreLd];
     __shared__ __align__(16) uint8_t sb[kDecScoreKeys][kScoreLd];
     __shared__ float sks[kDecScoreKeys];
-    __syncthreads();
+    basalt_lds_barrier();
     if (key0 >= s_n) return;
     uint32_t kw[kKeyTileLoads<kDecScoreKeys, kDecScoreWarps * 32>];
     key_tile_load<kDecScoreKeys, kDecScoreWarps * 32>(kw, idx, cs, key0, s_n);
@@ -456,7 +456,7 @@ __device__ void idx_scores_decode_stage(const float* __restrict__ qf, const floa
         *reinterpret_cast<uint32_t*>(&sa[ar][4 * c]) = w;
     }
     key_tile_store<kDecScoreKeys, kDecScoreWarps * 32>(kw, sb, sks);
-    __syncthreads();
+    basalt_lds_barrier();
     const int g = lane >> 2, t = lane & 3;
     const int wbase = warp * kDecWarpKeys;
     float acc[kDecWarpKeys / 8][4] = {};
@@ -515,7 +515,7 @@ __device__ void idx_scores_decode_stage_gfx1030(const float* __restrict__ qf, co
     __shared__ __align__(16) uint16_t sa[kDecScoreRows * kIdxHeads][kIdxDim + 4];
     __shared__ __align__(16) float sb[kDecScoreKeys][kIdxDim + 4];   // FP32 staging (as the wide stage; 132 stride keeps float4 chunks aligned)
     __shared__ float sks[kDecScoreKeys];
-    __syncthreads();
+    basalt_lds_barrier();
     if (key0 >= s_n) return;
     for (int i = tid; i < kDecScoreRows * kIdxHeads * (kIdxDim / 4); i += kDecScoreWarps * 32) {
         const int ar = i / (kIdxDim / 4), c = i % (kIdxDim / 4);
@@ -545,7 +545,7 @@ __device__ void idx_scores_decode_stage_gfx1030(const float* __restrict__ qf, co
             }
         }
     }
-    __syncthreads();
+    basalt_lds_barrier();
     // Two A rows x 4 keys per thread: float4 key-tile loads over 4-wide d chunks and packed uint32
     // A loads (as the wide stage); same per-output accumulation order (d ascending), so decode
     // scores stay bit-identical to the wide path's.
@@ -576,14 +576,14 @@ __device__ void idx_scores_decode_stage_gfx1030(const float* __restrict__ qf, co
             acc1[kk] = fmaf(a1v[3], w.w, acc1[kk]);
         }
     }
-    __syncthreads();   // sb is dead; its storage becomes the [Arow][key] partials below
+    basalt_lds_barrier();   // sb is dead; its storage becomes the [Arow][key] partials below
     float* part = &sb[0][0];
 #pragma unroll
     for (int kk = 0; kk < kDecScoreKeys / 16; ++kk) {
         part[(2 * ag2) * kDecScoreKeys + kbase + kk] = acc0[kk];
         part[(2 * ag2 + 1) * kDecScoreKeys + kbase + kk] = acc1[kk];
     }
-    __syncthreads();
+    basalt_lds_barrier();
     if (tid < kDecScoreRows * 4) {
         const int tok = tid >> 2, kq = tid & 3;
         const int r = r0 + tok;
