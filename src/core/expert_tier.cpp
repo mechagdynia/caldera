@@ -1880,7 +1880,9 @@ void ExpertTier::promote(int layer, const Lookup& lk) {
         if (lk.dev[i] || lk.fetched[i] || lk.dropped[i] || !pinned(layer, lk.experts[i])) continue;   // pinned sources only
         // with the RAM tier caching the file, the experts the CPU keeps computing; else a repeat miss
         if (reads_.is_open() && s_.admit_uses == 0 ? !core::policy::count_use(uses_[(size_t) layer * n_expert_ + lk.experts[i]]) : !lk.again[i]) continue;
-        if (s_.admit_margin > 0 && !looks_.empty()) {   // only an expert looked up enough more than its victim
+        // Protect hot resident decode experts from one-off prefill bursts even when admit_margin == 0.
+        const bool check_prefill_guard = cost_policy_enabled_ && prefill_active() && !looks_.empty();
+        if ((s_.admit_margin > 0 && !looks_.empty()) || check_prefill_guard) {
             uint64_t best = 0;
             const uint64_t need = blob_bytes_at(layer, lk.experts[i]);
             const int32_t vs = oldest_slot(layer, /*homes_too=*/true, best, need);
@@ -1891,12 +1893,12 @@ void ExpertTier::promote(int layer, const Lookup& lk) {
                 const int32_t vo = owner_[(size_t) vs];
                 const int lv = vo >= 0 ? looks_[(size_t) layer * n_expert_ + vo] : 0;
                 const uint32_t cand_looks = looks_[(size_t) layer * n_expert_ + lk.experts[i]];
-                if (cost_policy_enabled_ &&
-                    core::policy::protect_from_prefill_eviction((uint32_t) std::max(lv, 0), cand_looks, prefill_active_)) {
+                if (check_prefill_guard &&
+                    core::policy::protect_from_prefill_eviction((uint32_t) std::max(lv, 0), cand_looks, true)) {
                     cost_stats_.residency_protected.fetch_add(1, std::memory_order_relaxed);
                     continue;
                 }
-                if ((int) cand_looks < lv + s_.admit_margin) continue;
+                if (s_.admit_margin > 0 && (int) cand_looks < lv + s_.admit_margin) continue;
             }
         }
         if (!move_to_peer(layer, lk.experts[i], lk.host[i])) {
@@ -1915,13 +1917,8 @@ void ExpertTier::recall(int layer, int64_t lo, int64_t n) {
         if (o >= 0 && std::find(r.begin(), r.end(), o) == r.end()) r.push_back(o);
     }
     const size_t base = (size_t) layer * n_expert_;
-    if (cost_policy_enabled_ && !looks_.empty()) {
-        std::stable_sort(r.begin(), r.end(), [&](int32_t a, int32_t b) {
-            return core::policy::is_hotter_expert(looks_[base + a], stamp_[base + a], looks_[base + b], stamp_[base + b]);
-        });
-    } else {
-        std::stable_sort(r.begin(), r.end(), [&](int32_t a, int32_t b) { return stamp_[base + a] > stamp_[base + b]; });
-    }
+    core::policy::sort_recalled_experts(r, looks_.empty() ? nullptr : looks_.data() + base, stamp_.data() + base,
+                                        cost_policy_enabled_);
 }
 
 bool ExpertTier::recalled() const {
@@ -2147,15 +2144,8 @@ void ExpertTier::keep_hottest(const std::vector<int64_t>& keep) {
             if (owner_[(size_t) s] >= 0) held.push_back((int32_t) s);
         for (int64_t s = nb + (int64_t) l * ext_per_layer_; ext_per_layer_ && s < nb + (int64_t) (l + 1) * ext_per_layer_; ++s)
             if (owner_[(size_t) s] >= 0) held.push_back((int32_t) s);
-        std::stable_sort(held.begin(), held.end(), [&](int32_t a, int32_t b) {
-            const int ea = owner_[(size_t) a], eb = owner_[(size_t) b];
-            if (cost_policy_enabled_ && !looks_.empty()) {
-                const uint32_t la = looks_[base + ea], lb = looks_[base + eb];
-                if (la != lb) return la > lb;
-            }
-            const uint64_t sa = stamp_[base + ea], sb = stamp_[base + eb];
-            return sa != sb ? sa > sb : ea < eb;
-        });
+        core::policy::sort_kept_slots(held, owner_.data(), looks_.empty() ? nullptr : looks_.data() + base,
+                                      stamp_.data() + base, cost_policy_enabled_);
         if (base_cap_.empty()) {
             const size_t nh = std::min<size_t>(held.size(), (size_t) kept);
             std::fill(hot.begin(), hot.end(), 0);

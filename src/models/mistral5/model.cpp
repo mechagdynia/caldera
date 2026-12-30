@@ -552,9 +552,17 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
         for (int e = 0; e < pack_.geo.n_expert; ++e)
             if (tier_->locate((int) l, e).dev == nullptr) off_card += pack_.experts[l].blob_bytes;
     const double gbps = req.reproducible ? 0.0 : core::probe_h2d_gbps();
-    prompt_chunk_from_ = chunk_from_rows(off_card, gbps);
-    if (tier_->cost_policy_enabled())
-        prompt_chunk_from_ = core::policy::cost_based_chunk_from(off_card, gbps, prompt_chunk_from_);
+    if (tier_->cost_policy_enabled() && off_card > 0 && !pack_.experts.empty()) {
+        const Geometry& g = pack_.geo;
+        core::policy::ExpertCostParams cp;
+        cp.h2d_gbps = gbps > 0.0 ? gbps : 32.0;
+        cp.expert_bytes = pack_.experts.front().blob_bytes;
+        cp.expert_flops_per_token = 2ull * (uint64_t) g.n_latent * (uint64_t) g.n_ff_exp * 2ull;
+        cp.all_experts_in_vram = false;
+        prompt_chunk_from_ = chunk_from_rows(off_card, gbps, cp, g.n_expert, g.n_used);
+    } else {
+        prompt_chunk_from_ = chunk_from_rows(off_card, gbps);
+    }
     basalt::log::info("basalt mistral5", "prompt reads of more than %d rows run as chunks (%.1f GB of experts off the card, %.1f GB/s to it%s)",
                       prompt_chunk_from_, (double) off_card / 1e9, gbps,
                       tier_->cost_policy_enabled() ? ", cost policy on" : "");

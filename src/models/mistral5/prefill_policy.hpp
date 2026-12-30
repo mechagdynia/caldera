@@ -1,5 +1,7 @@
 #pragma once
 
+#include "basalt/core/expert_cost_policy.hpp"
+
 #include <algorithm>
 #include <cstdint>
 
@@ -22,6 +24,22 @@ constexpr int chunk_from_rows(uint64_t off_card_bytes, double gbps) {
     if (gbps <= 0) return kChunkFrom;
     const double rows = std::min((double) off_card_bytes / (gbps * 1e9) * kWindowRows, (double) kMost);
     return std::max(kChunkFrom, (int) rows / kStep * kStep);
+}
+
+// Cost-aware chunk threshold: uses the roofline CPU/GPU expert cost model to find the smallest 64-row-aligned chunk
+// width where streaming offloaded experts over PCIe to GPU beats executing them on CPU, bounded by [base, 2048].
+// Full-VRAM models (off_card_bytes == 0 or p.all_experts_in_vram) return the base threshold unchanged.
+inline int chunk_from_rows(uint64_t off_card_bytes, double gbps, const core::policy::ExpertCostParams& p,
+                           int n_expert, int n_used) {
+    const int base = chunk_from_rows(off_card_bytes, gbps);
+    if (off_card_bytes == 0 || p.all_experts_in_vram || gbps <= 0.0 || n_expert <= 0 || n_used <= 0) return base;
+    constexpr int kMost = 2048, kStep = 64;
+    for (int rows = base; rows <= kMost; rows += kStep) {
+        const int avg_toks_per_expert = std::max(1, (rows * n_used) / n_expert);
+        if (core::policy::decide_prefill_target(p, avg_toks_per_expert) == core::policy::PrefillTarget::Gpu)
+            return rows;
+    }
+    return kMost;
 }
 
 }  // namespace basalt::models::mistral5

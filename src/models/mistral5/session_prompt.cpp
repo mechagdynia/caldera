@@ -32,11 +32,8 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
             err = "cannot copy the picture's rows";
             return false;
         }
-        core::ExpertTier* tier = m_.tier();
-        if (tier) tier->set_prefill_active(true);
-        const bool ok = forward(tokens, rows, pos0, 0, embeds ? w_.hn : nullptr, err);
-        if (tier) tier->set_prefill_active(false);
-        return ok;
+        const core::ExpertTier::PrefillScope prefill_guard(m_.tier());
+        return forward(tokens, rows, pos0, 0, embeds ? w_.hn : nullptr, err);
     }
     // a pass of S chunks of R rows, run block by block so that each layer's staged experts serve every chunk of it; a
     // chunk's rows, states and caches go as they would one chunk after the other

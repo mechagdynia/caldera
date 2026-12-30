@@ -21,4 +21,15 @@ static_assert(chunk_from_rows(40 * GB, 13.7) == 832);   // 2.9 s of copies
 static_assert(chunk_from_rows(4 * GB, 13.7) == 320);    // few experts off the card
 static_assert(chunk_from_rows(40 * GB, 0.5) == 2048);   // a riser
 
-int main() {}
+int main() {
+    basalt::core::policy::ExpertCostParams cp;
+    cp.h2d_gbps = 55.7;
+    cp.expert_bytes = 3500000;
+    cp.expert_flops_per_token = 2ull * 768 * 4096 * 2;
+    cp.all_experts_in_vram = true;
+    if (chunk_from_rows(0, 55.7, cp, 512, 10) != 320) return 1;
+    cp.all_experts_in_vram = false;
+    const int thr = chunk_from_rows(26 * GB, 55.7, cp, 512, 10);
+    if (thr < 320 || thr > 2048 || (thr % 64) != 0) return 1;
+    return 0;
+}

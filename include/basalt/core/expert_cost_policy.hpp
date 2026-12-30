@@ -10,6 +10,8 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
+#include <vector>
 
 namespace basalt::core::policy {
 
@@ -22,9 +24,9 @@ enum class PrefillTarget : uint8_t {
 struct ExpertCostParams {
     double h2d_gbps = 50.0;              ///< Measured PCIe host-to-device bandwidth (GB/s)
     double cpu_mem_gbps = 55.0;          ///< Host RAM read bandwidth (GB/s)
-    double cpu_gflops = 400.0;           ///< Effective CPU dequant + GEMM throughput (GFLOP/s)
+    double cpu_gflops = 350.0;           ///< Effective CPU dequant + GEMM throughput (GFLOP/s)
     double gpu_tflops = 80.0;            ///< Effective GPU MoE throughput (TFLOP/s)
-    double gpu_stage_overhead_us = 15.0; ///< Per-expert staging/launch overhead on GPU (us)
+    double gpu_stage_overhead_us = 25.0; ///< Per-expert staging/launch overhead on GPU (us)
     uint64_t expert_bytes = 0;           ///< Size of one offloaded expert blob in bytes
     uint64_t expert_flops_per_token = 0; ///< FLOPs per token routed to one expert
     bool all_experts_in_vram = false;    ///< True when every expert fits in VRAM (strict no-op)
@@ -45,10 +47,9 @@ struct ExpertCostStats {
     }
 };
 
-/// Parses BASALT_EXPERT_COST_POLICY value: "0" disables, anything else (including null/empty) enables.
+/// Parses BASALT_EXPERT_COST_POLICY value matching vmm.cpp convention: "0" disables; unset, empty, or nonzero enables.
 inline bool parse_cost_policy_env(const char* env) {
-    if (env == nullptr || env[0] == '\0') return true;
-    return env[0] != '0';
+    return env == nullptr || env[0] == '\0' || std::strcmp(env, "0") != 0;
 }
 
 /// Runtime A/B toggle: BASALT_EXPERT_COST_POLICY=0 disables the policy, =1 (default) enables it.
@@ -87,27 +88,36 @@ inline PrefillTarget decide_prefill_target(const ExpertCostParams& p, int tokens
                : PrefillTarget::Gpu;
 }
 
-/// Computes the chunk-vs-window prefill row threshold for a RAM-offloaded MoE model, accounting for PCIe transfer
-/// cost and VRAM lend/restore overhead. Returns `base_chunk_from` unchanged if all experts fit in VRAM.
-inline int cost_based_chunk_from(uint64_t off_card_bytes, double h2d_gbps, int base_chunk_from) {
-    if (off_card_bytes == 0) return base_chunk_from;
-    constexpr int kMinRows = 320;
-    constexpr int kMaxRows = 2048;
-    constexpr int kStep = 64;
-    if (h2d_gbps <= 0.0) return std::max(base_chunk_from, kMinRows);
-    // Streaming all off-card experts + lending/restoring hot VRAM slots adds ~1.15x effective transfer time;
-    // keep short/medium prefill tails on the CPU-assisted window path until GPU chunking clearly wins.
-    const double xfer_s = static_cast<double>(off_card_bytes) / (h2d_gbps * 1e9);
-    const double rows = std::min(xfer_s * 340.0, static_cast<double>(kMaxRows));
-    const int aligned = std::max(kMinRows, static_cast<int>(rows) / kStep * kStep);
-    return std::max(base_chunk_from, aligned);
-}
-
 /// Frequency-weighted residency comparator: prefers experts with higher decayed lookup count (`looks`),
 /// breaking ties by recency (`stamp`). Protects hot decode experts from being ranked below one-off prefill touches.
 inline bool is_hotter_expert(uint32_t looks_a, uint64_t stamp_a, uint32_t looks_b, uint64_t stamp_b) {
     if (looks_a != looks_b) return looks_a > looks_b;
     return stamp_a > stamp_b;
+}
+
+/// Orders a layer's expert IDs (used by ExpertTier::recall) from hottest to coldest:
+/// frequency-first (`looks`, then `stamp`) when `use_looks && looks != nullptr`, else pure recency (`stamp`).
+inline void sort_recalled_experts(std::vector<int32_t>& experts, const uint16_t* looks, const uint64_t* stamp,
+                                  bool use_looks) {
+    std::stable_sort(experts.begin(), experts.end(), [&](int32_t a, int32_t b) {
+        if (use_looks && looks != nullptr) return is_hotter_expert(looks[a], stamp[a], looks[b], stamp[b]);
+        return stamp[a] > stamp[b];
+    });
+}
+
+/// Orders a layer's resident slot indices (used by ExpertTier::keep_hottest) from hottest to coldest:
+/// frequency-first (`looks`, then `stamp`, then expert id) when `use_looks && looks != nullptr`, else recency + id.
+inline void sort_kept_slots(std::vector<int32_t>& slots, const int32_t* owner, const uint16_t* looks,
+                            const uint64_t* stamp, bool use_looks) {
+    std::stable_sort(slots.begin(), slots.end(), [&](int32_t a, int32_t b) {
+        const int ea = owner[a], eb = owner[b];
+        if (use_looks && looks != nullptr) {
+            const uint32_t la = looks[ea], lb = looks[eb];
+            if (la != lb) return la > lb;
+        }
+        const uint64_t sa = stamp[ea], sb = stamp[eb];
+        return sa != sb ? sa > sb : ea < eb;
+    });
 }
 
 /// Returns true if a resident hot expert should be protected from eviction by a one-off prefill burst.
