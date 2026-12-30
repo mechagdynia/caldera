@@ -5,7 +5,9 @@ import json
 
 from serve import frontend
 from serve.models import Dialect
-from serve.util.text import IM_END, IM_START
+from serve.util.text import IM_END
+
+IM_START = "<|im_start|>"
 
 
 class NemotronHTemplate:
@@ -14,17 +16,21 @@ class NemotronHTemplate:
     source = "nemotron_h fallback template (serve/models/nemotron_h.py)"
 
     def render(self, messages, tools=None, add_generation_prompt=True, enable_thinking=True,
-               preserve_thinking=True, **_):
+               preserve_thinking=True, continue_final_message=False, **_):
         parts = []
         if tools:
             tool_defs = "\n".join(json.dumps({"type": "function", "function": t}, ensure_ascii=False) for t in tools)
             parts.append(f"{IM_START}system\n# Tools\n\nYou have access to the following functions:\n{tool_defs}{IM_END}\n")
-        for m in messages:
+        for idx, m in enumerate(messages):
             role = m.get("role", "user")
             content = m.get("content") or ""
             if isinstance(content, list):
                 content = "".join(p.get("text", "") for p in content if p.get("type") == "text")
             if role == "assistant":
+                continuing = continue_final_message and idx == len(messages) - 1 and not (m.get("tool_calls") or [])
+                if continuing and not content and (thought := m.get("reasoning_content")):
+                    parts.append(f"{IM_START}assistant\n<think>\n{thought}")
+                    continue
                 body = ""
                 if preserve_thinking and (thought := m.get("reasoning_content")):
                     body += f"<think>\n{thought}\n</think>\n"
@@ -43,12 +49,12 @@ class NemotronHTemplate:
                         for k, v in (args.items() if isinstance(args, dict) else [])
                     )
                     body += f"\n<tool_call>\n<function={name}>\n{params}\n</function>\n</tool_call>"
-                parts.append(f"{IM_START}assistant\n{body}{IM_END}\n")
+                parts.append(f"{IM_START}assistant\n{body}" + ("" if continuing else f"{IM_END}\n"))
             elif role == "tool":
                 parts.append(f"{IM_START}user\n<tool_response>\n{content}\n</tool_response>{IM_END}\n")
             else:
                 parts.append(f"{IM_START}{role}\n{content}{IM_END}\n")
-        if add_generation_prompt:
+        if add_generation_prompt and not continue_final_message:
             parts.append(f"{IM_START}assistant\n")
             parts.append("<think>\n" if enable_thinking is not False else "<think></think>\n")
         return "".join(parts)

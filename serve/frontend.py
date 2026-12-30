@@ -66,9 +66,34 @@ class ChatTemplate:
         self.template = env.from_string(self.source)
 
     def render(self, messages: list[dict], tools: list[dict] | None = None, add_generation_prompt: bool = True,
-               **kwargs) -> str:
-        return self.template.render(messages=messages, tools=tools, add_generation_prompt=add_generation_prompt,
-                                    **kwargs)
+               continue_final_message: bool = False, **kwargs) -> str:
+        if continue_final_message:
+            add_generation_prompt = False
+        rendered = self.template.render(messages=messages, tools=tools, add_generation_prompt=add_generation_prompt,
+                                        continue_final_message=continue_final_message, **kwargs)
+        if continue_final_message and "continue_final_message" not in self.source:
+            rendered = strip_turn_closer(rendered)
+        return rendered
+
+
+_TURN_CLOSERS = (
+    "<|im_end|>", "<turn|>", "<end_of_turn>", "<|eot_id|>", "<|end|>", "<|endoftext|>",
+    "<|ernie:im_end|>", "<|hy_place▁holder▁no▁2|>", "</s>",
+)
+
+
+def is_assistant_continuation(messages: list[dict]) -> bool:
+    """Whether `messages` ends with an open assistant turn (no tool calls) to continue instead of closing."""
+    return bool(messages) and messages[-1].get("role") == "assistant" and not messages[-1].get("tool_calls")
+
+
+def strip_turn_closer(rendered: str, closers: tuple[str, ...] = _TURN_CLOSERS) -> str:
+    """Strip a single trailing end-of-turn closing token (plus optional trailing newline) for generic Jinja templates."""
+    trimmed = rendered.rstrip("\r\n")
+    for token in closers:
+        if trimmed.endswith(token):
+            return trimmed[:-len(token)]
+    return rendered
 
 
 # ------------------------------------------------------------------------------------------------ requests

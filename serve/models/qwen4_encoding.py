@@ -195,6 +195,7 @@ class Qwen4ChatEncoder:
         enable_thinking: bool | None = None,
         reasoning_effort: ReasoningEffortType = None,
         preserve_thinking: bool | None = True,
+        continue_final_message: bool = False,
     ) -> list[EncodeSegment]:
         """Build the segment list for a whole conversation."""
 
@@ -231,7 +232,8 @@ class Qwen4ChatEncoder:
             elif role == "user":
                 self._render_user(segs, m)
             elif role == "assistant":
-                self._render_assistant(segs, m, thinking_off=reasoning_effort == "off")
+                cont = continue_final_message and i == len(msgs) - 1 and not (m.get("tool_calls") or [])
+                self._render_assistant(segs, m, thinking_off=reasoning_effort == "off", continue_final=cont)
             elif role == "tool":
                 self._render_tool(segs, m)
             else:
@@ -240,7 +242,7 @@ class Qwen4ChatEncoder:
                     f"unsupported message role: {role!r}, expected {self.SUPPORTED_ROLES}"
                 )
 
-        if add_generation_prompt:
+        if add_generation_prompt and not continue_final_message:
             self._sp(segs, f"{IM_START}assistant\n", "gen", trainable=False)
             # Adaptive mode: the next token may be </think> (no reasoning) or
             # ordinary reasoning content. With thinking off (reasoning_effort ==
@@ -291,7 +293,7 @@ class Qwen4ChatEncoder:
         # Association IDs and legacy <tool_response> wrappers are not rendered.
         self._sp(segs, f"\n{IM_END}\n", "tool/role")
 
-    def _render_assistant(self, segs, m, *, thinking_off=False):
+    def _render_assistant(self, segs, m, *, thinking_off=False, continue_final=False):
         self._sp(segs, f"{IM_START}assistant\n", "asst/role", trainable=False)
         content = m.get("content")
         reasoning = m.get("reasoning_content")
@@ -308,28 +310,31 @@ class Qwen4ChatEncoder:
         # Internal whitespace, media and tool arguments are untouched. Emptied
         # segments are kept: there may be cache boundary/breakpoint flags which still
         # describe real content-part boundaries at the trimmed offsets.
-        for segment in content_block:
-            if not segment.text:
-                continue
-            if segment.allow_special:
-                break
-            segment.text = segment.text.lstrip()
-            if segment.text:
-                break
-        for segment in reversed(content_block):
-            if not segment.text:
-                continue
-            if segment.allow_special:
-                break
-            segment.text = segment.text.rstrip()
-            if segment.text:
-                break
+        if not continue_final:
+            for segment in content_block:
+                if not segment.text:
+                    continue
+                if segment.allow_special:
+                    break
+                segment.text = segment.text.lstrip()
+                if segment.text:
+                    break
+            for segment in reversed(content_block):
+                if not segment.text:
+                    continue
+                if segment.allow_special:
+                    break
+                segment.text = segment.text.rstrip()
+                if segment.text:
+                    break
 
         # Every historical assistant turn has exactly one tight think block.
         # Empty reasoning is ``<think></think>``. Normalize the reasoning's outer
         # whitespace just as for content, so the think block is stable across
         # re-encodes of the same history.
-        reasoning_text = self._reasoning_to_text(reasoning).strip()
+        raw_reasoning = self._reasoning_to_text(reasoning)
+        reasoning_text = raw_reasoning if continue_final else raw_reasoning.strip()
+        has_content = any(s.text for s in content_block)
         # Match compat's generation region: prefilled think tags carry no loss.
         self._sp(segs, THINK_O, "asst/think", trainable=False)
         self._dt(
@@ -338,6 +343,8 @@ class Qwen4ChatEncoder:
             "asst/think",
             trainable=True,
         )
+        if continue_final and not has_content and reasoning_text:
+            return
         self._sp(
             segs, THINK_C, "asst/think",
             trainable=not (thinking_off and not reasoning_text),
@@ -350,8 +357,9 @@ class Qwen4ChatEncoder:
         for tc in tool_calls:
             segs.extend(self._tool_call_segments(tc, trainable=True))
 
-        self._sp(segs, IM_END, "asst/role", trainable=True)
-        self._sp(segs, "\n", "asst/role", trainable=False)
+        if not continue_final:
+            self._sp(segs, IM_END, "asst/role", trainable=True)
+            self._sp(segs, "\n", "asst/role", trainable=False)
 
     def _tool_call_segments(self, tc: dict, *, trainable: bool) -> list[EncodeSegment]:
         name, arguments = self._tc_fields(tc)

@@ -100,6 +100,7 @@ class Ernie55Template:
         preserve_thinking: bool = True,
         parallel_tool_calls: bool = True,
         sort_keys: bool = True,
+        continue_final_message: bool = False,
         **_,
     ) -> str:
         if not isinstance(messages, (list, tuple)) or not messages:
@@ -154,6 +155,7 @@ class Ernie55Template:
             if role == "user" or (role == "system" and i > 0):
                 body.extend([START, role, "\n", text, END, "\n"])
             elif role == "assistant":
+                continuing = continue_final_message and i == n - 1 and not msg.get("tool_calls")
                 reasoning = msg.get("thoughts")
                 if not isinstance(reasoning, str):
                     reasoning = msg.get("reasoning_content")
@@ -165,6 +167,9 @@ class Ernie55Template:
                         text = text[text.rindex(THINK_END) + len(THINK_END):]
                     else:
                         reasoning = ""
+                if continuing and not text and reasoning:
+                    body.extend([START, "assistant\n", THINK, reasoning])
+                    continue
                 keep_thought = (not thinking_off) and (preserve_thinking or i > last_user)
                 body.extend([START, "assistant\n", THINK])
                 if keep_thought and reasoning.strip():
@@ -191,7 +196,8 @@ class Ernie55Template:
                             body.extend(['<parameter name="', str(k), '">', val_text, PARAM_END])
                         body.append(INVOKE_END + "\n")
                     body.append(CALL_END)
-                body.extend([END, "\n"])
+                if not continuing:
+                    body.extend([END, "\n"])
             elif role == "tool":
                 if i == 0 or messages[i - 1].get("role") != "tool":
                     body.append(START + "tool")
@@ -199,11 +205,11 @@ class Ernie55Template:
                 if i == n - 1 or messages[i + 1].get("role") != "tool":
                     body.append(END + "\n")
 
-        body_str = "".join(body).strip("\n")
+        body_str = "".join(body).lstrip("\n") if continue_final_message else "".join(body).strip("\n")
         if body_str:
             parts.append(body_str)
 
-        if add_generation_prompt:
+        if add_generation_prompt and not continue_final_message:
             prefix = (THINK + THINK_END) if thinking_off else THINK
             parts.extend(["\n", START, "assistant\n", prefix])
 

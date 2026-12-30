@@ -17,6 +17,7 @@ from serve.engine.mock import Engine
 from serve.api.grammar import GPROMPT_KEY, REQUEST_KEY as GRAMMAR_KEY
 from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY
 from serve.frontend import (LITERAL_TAGS, ChatTemplate, Event, effort_kwargs, ends_in_a_quote, forced_call,
+                            is_assistant_continuation,
                             images_of, mark_think_literals, media_of, unmark_think_literals)
 from serve.util import vram
 from serve.util.logbuf import LogBuffer
@@ -1311,6 +1312,9 @@ class Service:
         """Render the template. With `effort_end`, a non-default effort is rendered as the default up to the answer
         (same prefix, cache kept) and follows as a short system turn right before it."""
         kwargs = self.template_args(kwargs)
+        if is_assistant_continuation(messages):
+            return self.template.render(messages, tools=tools, add_generation_prompt=False,
+                                        continue_final_message=True, **kwargs)
         effort = kwargs.get("reasoning_effort")
         off = kwargs.get("enable_thinking") is False
         if not self.effort_end or not self.dialect.effort_turn or (not off and effort in (None, "", "xhigh", "high")):
@@ -1332,12 +1336,28 @@ class Service:
         prompt is tokenized whole."""
         segmented = getattr(self.template, "render_spans", None)
         if segmented is not None:
-            return segmented(messages, tools=tools, **self.template_args(kwargs))
+            targs = self.template_args(kwargs)
+            if is_assistant_continuation(messages):
+                targs = {**targs, "add_generation_prompt": False, "continue_final_message": True}
+            return segmented(messages, tools=tools, **targs)
         marked, marked_tools, changed = mark_think_literals(messages, tools, self.literals)
         prompt = self.render_prompt(marked, marked_tools, kwargs)
         if not changed:
             return prompt, [], []
         return *unmark_think_literals(prompt, self.literals), []
+
+    def _continuation_thinking(self, messages, kwargs: dict) -> bool:
+        """Whether the output parser starts in thinking mode for `messages`."""
+        if not is_assistant_continuation(messages):
+            return self.thinking_on(kwargs)
+        last = messages[-1]
+        content = last.get("content")
+        has_content = bool(content) if isinstance(content, str) else (
+            any(isinstance(p, dict) and bool(p.get("text")) for p in content) if isinstance(content, list) else bool(content)
+        )
+        if has_content:
+            return False
+        return self.thinking_on(kwargs) if bool(last.get("reasoning_content")) else False
 
     def thinking_on(self, kwargs: dict) -> bool:
         """Whether the reply may open a thinking block. A request's thinking off bans it, except on a template with
@@ -1447,7 +1467,9 @@ class Service:
         """The text path: the engine tokenizes, so the server sends the rendered prompt as it is and settles the
         answer cap with the engine (clip: cut to the room the context leaves)."""
         text, plain, cuts = self.render_text(messages, tools, kwargs)
-        tail = self.dialect.nothink_lead + force if force and kwargs.get("enable_thinking", True) is False else ""
+        continuing = is_assistant_continuation(messages)
+        lead = "" if continuing else self.dialect.nothink_lead
+        tail = lead + force if force and kwargs.get("enable_thinking", True) is False else ""
         ctx = self.engine.max_context
         if ctx <= 0:
             if getattr(self.engine, "starting", False):
@@ -1460,7 +1482,7 @@ class Service:
             max_new = ctx - CTX_SLACK
         prompt = PromptText(self.tok, text + tail, plain, tail, clip=unset or self.fit_max_tokens, cuts=cuts)
         prompt.max_new = max_new
-        return prompt, self.thinking_on(kwargs), max_new
+        return prompt, self._continuation_thinking(messages, kwargs), max_new
 
     def _check_images(self, messages, images) -> None:
         """Refuse, before rendering, a request whose images cannot reach the prompt."""
@@ -1488,10 +1510,11 @@ class Service:
             spliced = [self.dialect.video_text(r.times, r.rows) for r in results if not isinstance(r, int)] if videos else None
         ids = self.encode_prompt(messages, tools, kwargs, spliced)
         if force and kwargs.get("enable_thinking", True) is False:
-            ids = ids + self.tok.encode(self.dialect.nothink_lead + force, parse_special=True)
+            lead = "" if is_assistant_continuation(messages) else self.dialect.nothink_lead
+            ids = ids + self.tok.encode(lead + force, parse_special=True)
         if images:
             ids = self._expand_images(ids, [r for r in results if isinstance(r, int)])
-        return self._fit(ids, kwargs, max_new)
+        return self._fit(ids, kwargs, max_new, thinking=self._continuation_thinking(messages, kwargs))
 
     def _encode_media(self, media, images, videos, image_access) -> list:
         """The request's images and videos read and encoded into one embeddings file in prompt order
@@ -1570,7 +1593,7 @@ class Service:
             _refuse_images("the prompt and its images do not match")
         return out
 
-    def _fit(self, ids, kwargs, max_new):
+    def _fit(self, ids, kwargs, max_new, thinking=None):
         """(ids, thinking, max_new) with the answer cap settled against the context."""
         ctx = self.engine.max_context
         if ctx <= 0:
@@ -1589,7 +1612,7 @@ class Service:
             if not self.fit_max_tokens:
                 raise overflow_error(len(ids), max_new, ctx)
             max_new = max(1, room)          # fit_max_tokens: shorten rather than 400
-        return ids, self.thinking_on(kwargs), max_new
+        return ids, (self.thinking_on(kwargs) if thinking is None else thinking), max_new
 
     def _note(self, n, evs, st=None, rate=None):
         with self.status_lock:

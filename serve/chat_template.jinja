@@ -111,15 +111,22 @@
     {%- elif message.role == "user" %}
         {{- '<|im_start|>' + message.role + '\n' + content + '<|im_end|>' + '\n' }}
     {%- elif message.role == "assistant" %}
+        {%- set continuing = loop.last and (continue_final_message is defined and continue_final_message is true) and not (message.tool_calls and message.tool_calls is iterable and message.tool_calls is not mapping) %}
+        {%- set raw_content = render_content(message.content, true) %}
         {%- set reasoning_content = '' %}
         {%- if message.reasoning_content is string %}
             {%- set reasoning_content = message.reasoning_content %}
         {%- endif %}
-        {%- set reasoning_content = reasoning_content|trim %}
-        {%- if preserve_thinking is undefined or preserve_thinking is true or loop.index0 > ns.last_query_index %}
-            {{- '<|im_start|>' + message.role + '\n<think>\n' + reasoning_content + '\n</think>\n\n' + content }}
+        {%- if continuing and not raw_content and reasoning_content %}
+            {{- '<|im_start|>' + message.role + '\n<think>\n' + reasoning_content }}
         {%- else %}
-            {{- '<|im_start|>' + message.role + '\n' + content }}
+            {%- set out_content = raw_content if continuing else content %}
+            {%- set reasoning_content = reasoning_content|trim %}
+            {%- if preserve_thinking is undefined or preserve_thinking is true or loop.index0 > ns.last_query_index %}
+                {{- '<|im_start|>' + message.role + '\n<think>\n' + reasoning_content + '\n</think>\n\n' + out_content }}
+            {%- else %}
+                {{- '<|im_start|>' + message.role + '\n' + out_content }}
+            {%- endif %}
         {%- endif %}
         {%- if message.tool_calls and message.tool_calls is iterable and message.tool_calls is not mapping %}
             {%- for tool_call in message.tool_calls %}
@@ -155,7 +162,9 @@
                 {{- '</function>\n</tool_call>' }}
             {%- endfor %}
         {%- endif %}
-        {{- '<|im_end|>\n' }}
+        {%- if not continuing %}
+            {{- '<|im_end|>\n' }}
+        {%- endif %}
     {%- elif message.role == "tool" %}
         {%- if loop.first or loop.previtem.role != "tool" %}
             {{- '<|im_start|>user' }}

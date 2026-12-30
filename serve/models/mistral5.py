@@ -100,7 +100,7 @@ class Mistral5Template:
         return self.render_spans(messages, tools, **kwargs)[0]
 
     def render_spans(self, messages, tools=None, add_generation_prompt=True, enable_thinking=None, reasoning_effort=None,
-                     preserve_thinking=True, json_schema=None, **_) -> tuple[str, list, list]:
+                     preserve_thinking=True, json_schema=None, continue_final_message=False, **_) -> tuple[str, list, list]:
         effort = "low" if enable_thinking is False else (reasoning_effort or "high")
         if effort not in EFFORTS:
             raise frontend.TemplateRequestError(f"reasoning_effort {effort!r}: use one of {', '.join(EFFORTS)}")
@@ -152,6 +152,7 @@ class Mistral5Template:
                         data(p)
                 ctl(INST_END)
             elif role == "assistant":
+                continuing = continue_final_message and end == len(messages) and not any(a.get("tool_calls") for a in run)
                 keep_thinking = preserve_thinking is not False or end == len(messages)
                 pieces = []                             # text, and (thinking,) for a block kept in the prompt
                 for a in run:
@@ -163,13 +164,14 @@ class Mistral5Template:
                         raise frontend.TemplateRequestError("an assistant message cannot hold an image")
                     pieces.extend(parts)
                 pieces = _joined(pieces, TURN_JOIN)
-                if pieces and isinstance(pieces[-1], str):
+                if not continuing and pieces and isinstance(pieces[-1], str):
                     pieces[-1] = pieces[-1].rstrip(" ")
-                for p in pieces:
+                for idx_p, p in enumerate(pieces):
                     if isinstance(p, tuple):
                         ctl(THINK)
                         data(p[0])
-                        ctl(THINK_END)
+                        if not (continuing and idx_p == len(pieces) - 1):
+                            ctl(THINK_END)
                     else:
                         data(p)
                 for a in run:
@@ -179,7 +181,8 @@ class Mistral5Template:
                         data(f.get("name", ""))
                         ctl(ARGS)
                         data(json.dumps(_arguments(f.get("arguments", {})), ensure_ascii=False))
-                ctl(EOS)
+                if not continuing:
+                    ctl(EOS)
             elif role == "tool":
                 ctl(RESULTS)
                 for p in _text(m.get("content")):

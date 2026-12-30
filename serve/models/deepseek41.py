@@ -40,8 +40,11 @@ class DeepseekTemplate:
     source = "deepseek41 encoder (serve/models/deepseek41_encoding.py)"
 
     def render(self, messages, tools=None, add_generation_prompt=True, enable_thinking=True, reasoning_effort=None,
-               drop_thinking=True, **_):
+               drop_thinking=True, continue_final_message=False, **_):
         msgs = [dict(m) for m in messages]
+        if continue_final_message and msgs and msgs[-1].get("role") == "assistant" and not msgs[-1].get("tool_calls"):
+            msgs[-1]["wo_eos"] = True
+            add_generation_prompt = False
         if tools:
             wrapped = [{"type": "function", "function": t} for t in tools]
             if msgs and msgs[0].get("role") == "system":

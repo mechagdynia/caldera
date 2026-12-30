@@ -119,8 +119,7 @@ class Reference(unittest.TestCase):
     def test_a_model_turn_that_ends_after_its_answer_keeps_its_thinking(self):
         msgs = [USER, {"role": "assistant", "content": "Hello.", "reasoning_content": "fresh"}]
         self.assertEqual(render(msgs, enable_thinking=False),
-                         BOS + TURN_USER + "<|turn>model\n<|channel>thought\nfresh\n<channel|>Hello.<turn|>\n<|turn>model\n"
-                         + EMPTY)
+                         BOS + TURN_USER + "<|turn>model\n<|channel>thought\nfresh\n<channel|>Hello.")
 
     def test_tools_are_declared_in_the_system_turn(self):
         self.assertEqual(render([USER], TOOLS), THINK + DECLARED + "<turn|>\n" + TURN_USER + "<|turn>model\n")
