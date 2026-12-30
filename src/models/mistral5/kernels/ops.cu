@@ -15,9 +15,10 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
-
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 
 namespace basalt::models::mistral5 {
 namespace {
@@ -979,6 +980,10 @@ __global__ void gdp_gate_norm_kernel(const float* __restrict__ x, const float* _
     }
 }
 
+#if defined(__HIPCC__)
+#include "gdp_fused.cuh"
+#endif
+
 unsigned elems_grid(int64_t n) { return (unsigned) std::min<int64_t>((n + 255) / 256, 65535); }
 
 }  // namespace
@@ -1252,6 +1257,33 @@ void gdp_gate_norm(const float* x, const float* gate, int64_t ld, const float* w
     bk::launch_pdl(gdp_gate_norm_kernel, dim3((unsigned) ((s.heads + 7) / 8), (unsigned) rows), dim3(256), 0,
         (cudaStream_t) stream, x, gate, ld, w, eps, s.heads, y, static_cast<Q81*>(yq));
     check("gdp_gate_norm");
+}
+
+bool gdp_decode_fused(const float* xa, int E, const uint16_t* ab_w,
+                      const float* proj, int64_t ld_proj, const float* conv_w, const float* conv_state,
+                      const float* a_log, const float* dt_bias, const float* norm_w, float rms_eps,
+                      const float* state_in, float* state_out,
+                      float* rec_in, float* rec_conv, float* rec_ab, int64_t ld_ab,
+                      int rows, const GdpShape& s, float* y, void* yq, void* stream) {
+#if defined(__HIPCC__)
+    static const bool enabled = []() {
+        const char* v = std::getenv("BASALT_GDP_FUSED");
+        return !v || std::string_view(v) != "0";
+    }();
+    if (!enabled || rows < 1 || rows > kGdpFusedMaxRows || s.heads != 24 || s.n != 3 || s.conv != 4 || E <= 0)
+        return false;
+    bk::launch_pdl(gdp_decode_fused_kernel, dim3((unsigned) s.heads), dim3(kGdpFusedThreads), 0, (cudaStream_t) stream,
+                   xa, E, ab_w, proj, ld_proj, conv_w, conv_state, a_log, dt_bias, s.decay_lower_bound, norm_w, rms_eps,
+                   state_in, state_out, rec_in, rec_conv, rec_ab, ld_ab, rows, s.heads, y, static_cast<Q81*>(yq));
+    check("gdp_decode_fused");
+    return true;
+#else
+    (void) xa; (void) E; (void) ab_w; (void) proj; (void) ld_proj; (void) conv_w; (void) conv_state;
+    (void) a_log; (void) dt_bias; (void) norm_w; (void) rms_eps; (void) state_in; (void) state_out;
+    (void) rec_in; (void) rec_conv; (void) rec_ab; (void) ld_ab; (void) rows; (void) s; (void) y; (void) yq;
+    (void) stream;
+    return false;
+#endif
 }
 
 }  // namespace basalt::models::mistral5

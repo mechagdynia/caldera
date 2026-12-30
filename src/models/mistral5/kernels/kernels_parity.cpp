@@ -8,6 +8,7 @@
 //   4. the vision glue: v_qkv_rope, v_softmax_bf16, v_unfold2, v_swiglu
 #include "basalt/models/mistral5/kernels.hpp"
 #include "basalt/kernels/mx_screen.hpp"
+#include "basalt/kernels/bf16_gemv.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "bench_mma_peak.hpp"
 #include "conv_prompt_parity.hpp"
@@ -423,6 +424,75 @@ void test_gdp() {
     expect(host(d_gq, gq) == host(d_gqr, gq), "gdp_gate_norm: q8_1 codes are native_quantize_q8_1's bits");
     cudaFree(d_gq);
     cudaFree(d_gqr);
+
+    // 4-in-1 fused decode GDP vs 4-kernel sequence (rows in {1, 4, 8})
+    {
+        constexpr int kE = 256;
+        GdpShape fs{};
+        fs.heads = 24; fs.n = 3; fs.conv = 4; fs.decay_lower_bound = -10.f;
+        const int fcc = fs.conv_cols(), fabw = fs.heads * (1 + fs.n), fld = fcc + fs.out_cols();
+        const size_t fsf = (size_t) fs.heads * kGdpV * kGdpK;
+        auto ab_w_f = rnd((size_t) fabw * kE, -0.3f, 0.3f, 51);
+        std::vector<uint16_t> ab_w_bf(ab_w_f.size());
+        for (size_t i = 0; i < ab_w_f.size(); ++i) {
+            uint32_t u = 0;
+            std::memcpy(&u, &ab_w_f[i], 4);
+            u += 0x7FFFu + ((u >> 16) & 1u);
+            ab_w_bf[i] = static_cast<uint16_t>(u >> 16);
+        }
+        auto f_cw = rnd((size_t) fcc * fs.conv, -0.3f, 0.3f, 52);
+        auto f_cst = rnd((size_t) (fs.conv - 1) * fcc, -0.5f, 0.5f, 53);
+        auto f_al = rnd(fs.heads, -1.f, 0.5f, 54);
+        auto f_dt = rnd(fs.heads, -0.5f, 0.5f, 55);
+        auto f_nw = rnd(fs.out_cols(), 0.5f, 1.5f, 56);
+        auto f_s0 = rnd(fsf, -0.2f, 0.2f, 57);
+        uint16_t* d_abw_bf = dev(ab_w_bf);
+        float *d_fcw = dev(f_cw), *d_fcst = dev(f_cst), *d_fal = dev(f_al), *d_fdt = dev(f_dt), *d_fnw = dev(f_nw);
+        for (int fr : {1, 4, 8}) {
+            auto f_xa = rnd((size_t) fr * kE, -0.5f, 0.5f, 60 + fr);
+            auto f_proj = rnd((size_t) fr * fld, -0.5f, 0.5f, 70 + fr);
+            float *d_xa = dev(f_xa), *d_fp = dev(f_proj), *d_fs_ref = dev(f_s0), *d_fs_got = dev(f_s0);
+            float *d_in_ref = zeros<float>((size_t) fr * fcc), *d_in_got = zeros<float>((size_t) fr * fcc);
+            float *d_cv_ref = zeros<float>((size_t) fr * fcc), *d_cv_got = zeros<float>((size_t) fr * fcc);
+            float *d_ab_ref = zeros<float>((size_t) fr * fabw), *d_ab_got = zeros<float>((size_t) fr * fabw);
+            float *d_go_ref = zeros<float>((size_t) fr * fs.out_cols());
+            float *d_y_ref = zeros<float>((size_t) fr * fs.out_cols()), *d_y_got = zeros<float>((size_t) fr * fs.out_cols());
+            const size_t fq_b = (size_t) fr * fs.out_cols() / 32 * 36;
+            uint8_t *d_q_ref = zeros<uint8_t>(fq_b), *d_q_got = zeros<uint8_t>(fq_b);
+
+            basalt::kernels::bf16_gemv_fp32_mmvf_multi(d_xa, kE, d_abw_bf, d_ab_ref, fabw, kE, fabw, fr, nullptr);
+            gdp_conv_prep(d_fp, fld, d_fcw, d_fcst, fr, fs, d_cv_ref, d_in_ref, d_ab_ref, fabw, d_fal, d_fdt, nullptr);
+            gdp_scan(d_cv_ref, d_ab_ref, fabw, d_fs_ref, d_fs_ref, fr, fs, d_go_ref, nullptr);
+            gdp_gate_norm(d_go_ref, d_fp + fcc, fld, d_fnw, 1e-5f, fr, fs, d_y_ref, d_q_ref, nullptr);
+
+            const bool ran = gdp_decode_fused(d_xa, kE, d_abw_bf, d_fp, fld, d_fcw, d_fcst, d_fal, d_fdt, d_fnw, 1e-5f,
+                                              d_fs_got, d_fs_got, d_in_got, d_cv_got, d_ab_got, fabw, fr, fs, d_y_got,
+                                              d_q_got, nullptr);
+            if (ran) {
+                cudaDeviceSynchronize();
+                auto to_d = [](const std::vector<float>& v) { return std::vector<double>(v.begin(), v.end()); };
+                expect(rel_err(host(d_y_got, (size_t) fr * fs.out_cols()),
+                               to_d(host(d_y_ref, (size_t) fr * fs.out_cols())), 1e-2) < 1e-4,
+                       "gdp_decode_fused y parity");
+                expect(rel_err(host(d_fs_got, fsf), to_d(host(d_fs_ref, fsf)), 1e-2) < 1e-4,
+                       "gdp_decode_fused state parity");
+                expect(host(d_in_got, (size_t) fr * fcc) == host(d_in_ref, (size_t) fr * fcc),
+                       "gdp_decode_fused rec_in");
+                expect(rel_err(host(d_cv_got, (size_t) fr * fcc),
+                               to_d(host(d_cv_ref, (size_t) fr * fcc)), 1e-2) < 1e-5,
+                       "gdp_decode_fused rec_conv");
+                expect(rel_err(host(d_ab_got, (size_t) fr * fabw),
+                               to_d(host(d_ab_ref, (size_t) fr * fabw)), 1e-2) < 1e-4,
+                       "gdp_decode_fused rec_ab");
+            }
+            for (void* p : {(void*) d_xa, (void*) d_fp, (void*) d_fs_ref, (void*) d_fs_got, (void*) d_in_ref,
+                            (void*) d_in_got, (void*) d_cv_ref, (void*) d_cv_got, (void*) d_ab_ref, (void*) d_ab_got,
+                            (void*) d_go_ref, (void*) d_y_ref, (void*) d_y_got, (void*) d_q_ref, (void*) d_q_got})
+                cudaFree(p);
+        }
+        for (void* p : {(void*) d_abw_bf, (void*) d_fcw, (void*) d_fcst, (void*) d_fal, (void*) d_fdt, (void*) d_fnw})
+            cudaFree(p);
+    }
     std::vector<double> yref(oref.size());
     for (int r = 0; r < R; ++r)
         for (int h = 0; h < H; ++h) {

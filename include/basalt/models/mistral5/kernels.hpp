@@ -225,6 +225,15 @@ void gdp_scan_segs(int64_t ld_ab, const GdpShape& s, float* out, const GdpSeg* s
 /// apart. With `yq`, also y's q8_1 codes (the bits of basalt::kernels::native_quantize_q8_1 of y).
 void gdp_gate_norm(const float* x, const float* gate, int64_t ld, const float* w, float eps, int rows, const GdpShape& s,
                    float* y, void* yq, void* stream);
+/// Fused decode GDP: [a|b] BF16 GEMV + conv1d/SiLU/L2-norm + 3x Householder scan + gated RMSNorm (+ optional q8_1).
+/// Writes rec_in, rec_conv, rec_ab, state_out, y, and optional yq (bit-compatible with gdp_commit / gdp_conv_commit).
+/// Returns true if launched; false -> caller runs the existing 4-kernel sequence.
+bool gdp_decode_fused(const float* xa, int E, const uint16_t* ab_w,
+                      const float* proj, int64_t ld_proj, const float* conv_w, const float* conv_state,
+                      const float* a_log, const float* dt_bias, const float* norm_w, float rms_eps,
+                      const float* state_in, float* state_out,
+                      float* rec_in, float* rec_conv, float* rec_ab, int64_t ld_ab,
+                      int rows, const GdpShape& s, float* y, void* yq, void* stream);
 
 // ---- the sparse MQA ---------------------------------------------------------------------------------------------------
 
