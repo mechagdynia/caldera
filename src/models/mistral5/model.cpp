@@ -142,6 +142,7 @@ bool Mistral5Model::draft_vocab(std::string& err) {
     }
     dhead_ = {w, n, K};
     dmap_ = map;
+    dmap_host_ = std::move(ids);
     basalt::log::info("basalt mistral5", "draft head: %lld of %d tokens (%s, %.0f MiB)", (long long) n, V, path.c_str(),
                       (double) mx8_bytes(n, K) / 1048576.0);
     return true;
@@ -387,17 +388,17 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
         basalt::log::info("basalt mistral5", "draft head: a 2-bit copy of its %lld rows, %.0f MiB", (long long) dv,
                           (double) basalt::kernels::mx_screen_bytes((int) E, dv) / (1 << 20));
     }
-    // optional external .mtp sidecar (EAGLE-3 / blended MTP + EAGLE-3): zero allocations when disabled or --spec < 2
+    // optional external .mtp sidecar (EAGLE-3 / blended MTP + EAGLE-3): validate and size in plan(), upload in attach()
+    uint64_t sidecar_weight_b = 0;
     if (!sidecar_file().empty() && req.spec >= 2) {
-        auto sc = std::make_unique<MtpSidecarDevice>();
-        if (!sc->load(sidecar_file(), (int) E, (int) V, (int) g.blocks.size(), sidecar_blend(), err))
+        MtpSidecarFile meta;
+        if (!meta.open(sidecar_file(), err) || !meta.validate_for_model((int) E, (int) V, (int) g.blocks.size(), err))
             return fail("mtp sidecar: " + err);
-        const int sc_drafts = std::min({req.spec - 1, sc->max_depth(), kMaxDrafts});
+        const int sc_drafts = std::min({req.spec - 1, (int) meta.header.max_depth, kMaxDrafts});
         drafts_ = mtp_ ? std::min(drafts_, sc_drafts) : sc_drafts;
-        basalt::log::info("basalt mistral5", "mtp sidecar: %s (%.1f MiB VRAM, %d taps, drafts %d, %s alpha=%.2f)",
-                          sidecar_file().c_str(), (double) sc->vram_bytes() / (double) kMiB, sc->n_taps(), drafts_,
-                          mtp_ ? "blended MTP+EAGLE-3" : "EAGLE-3", (double) sc->blend_alpha());
-        sidecar_ = std::move(sc);
+        sidecar_weight_b = meta.device_weight_bytes();
+        weight_bytes_ += sidecar_weight_b;
+        sidecar_meta_ = std::move(meta);
     }
     if (!std::isfinite(g.clamp) || g.clamp <= 0.f || g.n_expert <= 0 || g.n_latent <= 0 || g.n_ff_exp <= 0)
         return fail("invalid MXFP4 expert geometry or activation clamp");
@@ -437,7 +438,13 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     const uint64_t cells = cell_bytes(g, kv_, mtp_) * (uint64_t) want + (uint64_t) slots_ * (4ull << 20);
     kv_pool_.pool.set_budget(cells + (uint64_t) slots_ * slot_bytes(g, mtp_));
     const uint64_t state_room = req.diag_tier_frozen ? (uint64_t) slots_ * slot_bytes(g, mtp_) : slot_bytes(g, mtp_);
-    const uint64_t need = cells + state_room + batch_bytes(g, batch_rows_, want) + kModuleRoom;
+    uint64_t sidecar_room = sidecar_weight_b;
+    if (sidecar_meta_) {
+        const uint64_t tap_b = (uint64_t) sidecar_meta_->header.n_taps * (uint64_t) E * 4 *
+                               (sidecar_meta_->needs_block_taps() ? (uint64_t) (1 + kRows) : 1ull);
+        sidecar_room += (uint64_t) slots_ * (MtpSidecarScratch::device_bytes(sidecar_meta_->header) + tap_b);
+    }
+    const uint64_t need = cells + state_room + batch_bytes(g, batch_rows_, want) + sidecar_room + kModuleRoom;
     reserve_mib_ = reserve.mib;
     basalt::log::info("basalt mistral5", "%d slot%s: KV pool %.0f MiB (cells %.0f, a slot's state %.0f), shared scratch %.0f MiB",
                       slots_, slots_ > 1 ? "s" : "", (double) kv_pool_.pool.budget() / 1048576.0, (double) cells / 1048576.0,
@@ -584,6 +591,26 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
     if (head_screen_) {   // the draft head is on the card now
         basalt::kernels::mx_screen_pack(draft_head().w, (int) pack_.geo.n_embd, draft_head().rows, head_screen_, nullptr);
         if (cudaDeviceSynchronize() != cudaSuccess) return {model::Status::Error, "mistral5: the draft head's copy failed"};
+    }
+    if (sidecar_meta_) {
+        const Geometry& g = pack_.geo;
+        auto sc = std::make_unique<MtpSidecarDevice>();
+        if (!sc->load(sidecar_meta_->path, g.n_embd, g.n_vocab, (int) g.blocks.size(), sidecar_blend(), err))
+            return {model::Status::Error, "mistral5: mtp sidecar: " + err};
+        const bool both_full = (dmap_ == nullptr && sc->draft_map() == nullptr && sc->output_vocab() == g.n_vocab);
+        const bool both_sub = (dmap_ != nullptr && sc->draft_map() != nullptr && dmap_host_ == sc->draft_map_host());
+        mtp_blend_compatible_ = mtp_ && (both_full || both_sub);
+        if (mtp_ && sc->blend_alpha() < 1.0f && !mtp_blend_compatible_) {
+            basalt::log::warn("basalt mistral5",
+                              "mtp sidecar: --mtp-blend %.2f requested, but built-in MTP draft vocab (%lld, %s) and "
+                              "sidecar vocab (%d, %s) mappings do not match; using pure EAGLE-3 sidecar (alpha=1.0)",
+                              (double) sc->blend_alpha(), (long long) draft_head().rows, dmap_ ? "subset" : "full",
+                              sc->output_vocab(), sc->draft_map() ? "subset" : "full");
+        }
+        basalt::log::info("basalt mistral5", "mtp sidecar: %s (%.1f MiB VRAM, %d taps, drafts %d, %s alpha=%.2f)",
+                          sidecar_meta_->path.c_str(), (double) sc->vram_bytes() / (double) kMiB, sc->n_taps(), drafts_,
+                          mtp_blend_compatible_ ? "blended MTP+EAGLE-3" : "EAGLE-3", (double) sc->blend_alpha());
+        sidecar_ = std::move(sc);
     }
     if (!shared_init(err)) return {model::Status::Error, "mistral5: " + err};
     for (int i = 0; i < slots_; ++i) {

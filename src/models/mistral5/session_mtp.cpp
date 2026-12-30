@@ -193,7 +193,7 @@ void Session::draft_chain(int n, int64_t keys) {
 void Session::draft_sidecar_chain(int n, int64_t keys) {
     const MtpSidecarDevice& sc = *m_.sidecar();
     const float alpha = sc.blend_alpha();
-    const bool blend_mtp = m_.mtp() != nullptr && alpha < 1.0f && sc.output_vocab() == (int) m_.draft_head().rows;
+    const bool blend_mtp = m_.mtp_blend_compatible() && alpha < 1.0f;
     const int E = g_.n_embd;
     const float eps = g_.rms_eps;
     for (int j = 0; j < n; ++j) {
@@ -228,7 +228,7 @@ void Session::draft_sidecar_chain(int n, int64_t keys) {
             mx8(w, m_.draft_head(), w.hn, 1, ds_.logits);
             mtp_logits = ds_.logits;
         }
-        sc.step_gpu(j, m_.embedding(), tok, sidecar_h_last_, mtp_logits, blend_mtp ? alpha : 1.0f, pick, lp, stream_);
+        sc.step_gpu(j, m_.embedding(), tok, sidecar_h_last_, mtp_logits, blend_mtp ? alpha : 1.0f, sidecar_scr_, pick, lp, stream_);
     }
 }
 

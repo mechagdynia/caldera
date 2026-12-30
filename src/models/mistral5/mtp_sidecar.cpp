@@ -50,7 +50,8 @@ float bf16_to_f32(uint16_t b) {
 }
 
 bool read_exact(std::FILE* f, uint64_t offset, void* dst, uint64_t bytes, std::string& err, const std::string& what) {
-    if (std::fseek(f, static_cast<long>(offset), SEEK_SET) != 0) {
+    if (offset > static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) ||
+        platform::fseek64(f, static_cast<int64_t>(offset), SEEK_SET) != 0) {
         err = what + ": seek failed at offset " + std::to_string(offset);
         return false;
     }
@@ -263,6 +264,12 @@ bool MtpSidecarFile::needs_block_taps() const {
     return false;
 }
 
+uint64_t MtpSidecarFile::device_weight_bytes() const {
+    uint64_t total = 0;
+    for (const auto& [name, t] : tensors) total += (t.bytes + 255ull) & ~255ull;
+    return total;
+}
+
 bool write_sidecar_file(const std::string& path, MtpSidecarHeader header,
                         const std::vector<MtpSidecarWriteTensor>& tensors, std::string& err) {
     std::memcpy(header.magic, kSidecarMagic, 4);
@@ -411,6 +418,49 @@ void MtpSidecarHost::forward_step(int step, const float* h_taps, const float* h_
     pick_token = draft_map.empty() ? best : draft_map[static_cast<size_t>(best)];
 }
 
+MtpSidecarScratch::~MtpSidecarScratch() {
+    for (void* p : bufs) (void) cudaFree(p);
+}
+
+uint64_t MtpSidecarScratch::device_bytes(const MtpSidecarHeader& hdr) {
+    const uint64_t E = hdr.n_embd;
+    const uint64_t F = hdr.n_ff;
+    const uint64_t V = hdr.draft_vocab > 0 ? hdr.draft_vocab : hdr.n_vocab;
+    const uint64_t lp_scr = bk::row_logprobs_scratch_floats(1, static_cast<int>(V));
+    auto aligned = [](uint64_t b) { return (std::max<uint64_t>(b, 16) + 255ull) & ~255ull; };
+    return aligned(E * 4) * 7 + aligned(2 * E * 4) + aligned(F * 4) * 2 + aligned(V * 4) * 2 +
+           aligned(lp_scr * 4) + aligned(sizeof(int32_t));
+}
+
+bool MtpSidecarScratch::init(const MtpSidecarHeader& hdr, std::string& err) {
+    const size_t E = hdr.n_embd;
+    const size_t F = hdr.n_ff;
+    const size_t V = hdr.draft_vocab > 0 ? hdr.draft_vocab : hdr.n_vocab;
+    bool ok = true;
+    auto fbuf = [&](size_t n) { return static_cast<float*>(core::device_take(bufs, n * sizeof(float), ok)); };
+    d_emb = fbuf(E);
+    d_hfused = fbuf(E);
+    d_cat = fbuf(2 * E);
+    d_x = fbuf(E);
+    d_xn = fbuf(E);
+    d_gate = fbuf(F);
+    d_up = fbuf(F);
+    d_ffn = fbuf(E);
+    d_hnext = fbuf(E);
+    d_hout = fbuf(E);
+    d_logits = fbuf(V);
+    d_blend = fbuf(V);
+    d_lp_scr = fbuf(bk::row_logprobs_scratch_floats(1, static_cast<int>(V)));
+    d_raw_pick = static_cast<int32_t*>(core::device_take(bufs, sizeof(int32_t), ok));
+    if (!ok) {
+        for (void* p : bufs) (void) cudaFree(p);
+        bufs.clear();
+        err = "out of device memory for .mtp sidecar per-session scratch";
+        return false;
+    }
+    return true;
+}
+
 MtpSidecarDevice::~MtpSidecarDevice() {
     for (void* p : bufs_) (void) cudaFree(p);
 }
@@ -426,6 +476,7 @@ bool MtpSidecarDevice::load(const std::string& path, int n_embd, int n_vocab, in
     MtpSidecarHost host;
     if (!host.load(path, n_embd, n_vocab, n_blocks, err)) return false;
     file_ = std::move(host.file);
+    draft_map_host_ = host.draft_map;
     blend_alpha_ = blend_override >= 0.0f ? blend_override : file_.header.blend_alpha;
     vram_bytes_ = 0;
 
@@ -455,25 +506,6 @@ bool MtpSidecarDevice::load(const std::string& path, int n_embd, int n_vocab, in
     d_lm_head_ = upload(host.lm_head);
     d_draft_map_ = upload(host.draft_map);
 
-    const size_t E = file_.header.n_embd;
-    const size_t F = file_.header.n_ff;
-    const size_t V = static_cast<size_t>(file_.output_vocab());
-    auto fbuf = [&](size_t n) { return static_cast<float*>(alloc_dev(n * sizeof(float), ok)); };
-    d_emb_ = fbuf(E);
-    d_hfused_ = fbuf(E);
-    d_cat_ = fbuf(2 * E);
-    d_x_ = fbuf(E);
-    d_xn_ = fbuf(E);
-    d_gate_ = fbuf(F);
-    d_up_ = fbuf(F);
-    d_ffn_ = fbuf(E);
-    d_hnext_ = fbuf(E);
-    d_hout_ = fbuf(E);
-    d_logits_ = fbuf(V);
-    d_blend_ = fbuf(V);
-    d_lp_scr_ = fbuf(bk::row_logprobs_scratch_floats(1, static_cast<int>(V)));
-    d_raw_pick_ = static_cast<int32_t*>(alloc_dev(sizeof(int32_t), ok));
-
     if (!ok) {
         for (void* p : bufs_) (void) cudaFree(p);
         bufs_.clear();
@@ -485,45 +517,46 @@ bool MtpSidecarDevice::load(const std::string& path, int n_embd, int n_vocab, in
 }
 
 void MtpSidecarDevice::step_gpu(int step, const uint16_t* embd_table, const int32_t* tok_dev, const float* h_taps,
-                                const float* mtp_logits, float alpha, int32_t* pick_out, float* lp_out, void* stream) const {
+                                const float* mtp_logits, float alpha, MtpSidecarScratch& scratch,
+                                int32_t* pick_out, float* lp_out, void* stream) const {
     const int E = static_cast<int>(file_.header.n_embd);
     const int F = static_cast<int>(file_.header.n_ff);
     const int V = file_.output_vocab();
     const float eps = file_.header.rms_eps;
     auto st = static_cast<cudaStream_t>(stream);
 
-    const float* h_in = d_hnext_;
+    const float* h_in = scratch.d_hnext;
     if (step == 0) {
         const int in_dim = static_cast<int>(file_.header.n_taps) * E;
-        bk::bf16_gemv_fp32_mmvf_multi(h_taps, in_dim, d_fc_, d_hfused_, E, in_dim, E, 1, st);
-        h_in = d_hfused_;
+        bk::bf16_gemv_fp32_mmvf_multi(h_taps, in_dim, d_fc_, scratch.d_hfused, E, in_dim, E, 1, st);
+        h_in = scratch.d_hfused;
     }
 
-    embed_rows(embd_table, tok_dev, 1, E, d_emb_, stream);
-    mtp_concat(d_emb_, h_in, d_enorm_, d_hnorm_, eps, 1, E, d_cat_, stream);
-    bk::bf16_gemv_fp32_mmvf_multi(d_cat_, 2 * E, d_eh_proj_, d_x_, E, 2 * E, E, 1, st);
-    bk::rms_norm_rows(d_x_, d_ffn_norm_, 1, E, eps, d_xn_, st);
-    bk::bf16_gemv_fp32_mmvf_multi(d_xn_, E, d_gate_proj_, d_gate_, F, E, F, 1, st);
-    bk::bf16_gemv_fp32_mmvf_multi(d_xn_, E, d_up_proj_, d_up_, F, E, F, 1, st);
-    swiglu_mul(d_gate_, d_up_, F, stream);
-    bk::bf16_gemv_fp32_mmvf_multi(d_gate_, F, d_down_proj_, d_ffn_, E, F, E, 1, st);
-    add(d_x_, d_ffn_, d_hnext_, E, stream);
-    bk::rms_norm_rows(d_hnext_, d_out_norm_, 1, E, eps, d_hout_, st);
-    bk::bf16_gemv_fp32_mmvf_multi(d_hout_, E, d_lm_head_, d_logits_, V, E, V, 1, st);
+    embed_rows(embd_table, tok_dev, 1, E, scratch.d_emb, stream);
+    mtp_concat(scratch.d_emb, h_in, d_enorm_, d_hnorm_, eps, 1, E, scratch.d_cat, stream);
+    bk::bf16_gemv_fp32_mmvf_multi(scratch.d_cat, 2 * E, d_eh_proj_, scratch.d_x, E, 2 * E, E, 1, st);
+    bk::rms_norm_rows(scratch.d_x, d_ffn_norm_, 1, E, eps, scratch.d_xn, st);
+    bk::bf16_gemv_fp32_mmvf_multi(scratch.d_xn, E, d_gate_proj_, scratch.d_gate, F, E, F, 1, st);
+    bk::bf16_gemv_fp32_mmvf_multi(scratch.d_xn, E, d_up_proj_, scratch.d_up, F, E, F, 1, st);
+    swiglu_mul(scratch.d_gate, scratch.d_up, F, stream);
+    bk::bf16_gemv_fp32_mmvf_multi(scratch.d_gate, F, d_down_proj_, scratch.d_ffn, E, F, E, 1, st);
+    add(scratch.d_x, scratch.d_ffn, scratch.d_hnext, E, stream);
+    bk::rms_norm_rows(scratch.d_hnext, d_out_norm_, 1, E, eps, scratch.d_hout, st);
+    bk::bf16_gemv_fp32_mmvf_multi(scratch.d_hout, E, d_lm_head_, scratch.d_logits, V, E, V, 1, st);
 
-    const float* final_logits = d_logits_;
+    const float* final_logits = scratch.d_logits;
     if (mtp_logits != nullptr && alpha < 1.0f) {
-        blend_logits(mtp_logits, d_logits_, alpha, V, d_blend_, stream);
-        final_logits = d_blend_;
+        blend_logits(mtp_logits, scratch.d_logits, alpha, V, scratch.d_blend, stream);
+        final_logits = scratch.d_blend;
     }
 
     bk::SamplerParams greedy;
     greedy.greedy = true;
     greedy.temperature = 0.0f;
-    int32_t* raw = d_draft_map_ ? d_raw_pick_ : pick_out;
+    int32_t* raw = d_draft_map_ ? scratch.d_raw_pick : pick_out;
     bk::sample_tokens(final_logits, 1, V, nullptr, 0, greedy, raw, st);
-    bk::row_logprobs(final_logits, 1, V, raw, 0, lp_out, d_lp_scr_, st);
-    if (d_draft_map_) map_token_id(d_draft_map_, raw, pick_out, stream);
+    bk::row_logprobs(final_logits, 1, V, raw, 0, lp_out, scratch.d_lp_scr, st);
+    if (d_draft_map_) map_token_id(d_draft_map_, static_cast<int>(draft_map_host_.size()), raw, pick_out, stream);
 }
 
 }  // namespace basalt::models::mistral5

@@ -70,8 +70,8 @@ void mtp_concat(const float* e, const float* h, const float* we, const float* wh
 void swiglu_mul(float* gate, const float* up, int64_t n, void* stream);
 /// out[i] = (1 - alpha) * mtp_logits[i] + alpha * e3_logits[i] over n values (blended MTP + EAGLE-3 logits).
 void blend_logits(const float* mtp_logits, const float* e3_logits, float alpha, int64_t n, float* out, void* stream);
-/// out[0] = map[idx[0]]: maps a draft-vocabulary argmax index back to its base token ID.
-void map_token_id(const int32_t* map, const int32_t* idx, int32_t* out, void* stream);
+/// out[0] = map[idx[0]] (0 if idx[0] is out of [0, map_size)): maps a draft-vocabulary argmax index back to its base token ID.
+void map_token_id(const int32_t* map, int map_size, const int32_t* idx, int32_t* out, void* stream);
 
 // ---- the experts off the card: a decode window's hand-off to the host through mapped memory
 

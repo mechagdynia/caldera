@@ -288,6 +288,7 @@ private:
     float* h_last_ = nullptr;                // [E] the previous state, immediately before tap_
     float* sidecar_taps_ = nullptr;          // [n_taps][kRows][E] optional block taps for .mtp sidecar (null when disabled)
     float* sidecar_h_last_ = nullptr;        // [n_taps][E] settled taps for .mtp sidecar (null when disabled)
+    MtpSidecarScratch sidecar_scr_;          // per-session mutable scratch for .mtp sidecar (empty when disabled)
     int64_t win_pos_ = 0;                    // the last window's first position and rows (0 rows: settled)
     int win_rows_ = 0;
     int win_row0_ = 0;                       // its first row in the window it shared with other sessions

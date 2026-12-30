@@ -1,6 +1,7 @@
 // tests/models/mistral5/mtp_sidecar_test.cpp - unit and GPU parity tests for Mistral 5 .mtp sidecar format validation,
 // blended MTP + EAGLE-3 forward numerical parity, HIP/CUDA glue kernels (swiglu_mul, blend_logits, map_token_id), and
 // speculative verification + KV rollback consistency.
+#include "basalt/kernels/logprobs.hpp"
 #include "basalt/models/mistral5/kernels.hpp"
 #include "models/mistral5/mtp_sidecar.hpp"
 
@@ -423,17 +424,143 @@ void test_gpu_kernels_parity() {
         for (int32_t idx : {0, 1, 511, kMapSize - 1}) {
             int32_t got = -1;
             check(cudaMemcpy(d_idx, &idx, sizeof(int32_t), cudaMemcpyHostToDevice) == cudaSuccess, "map_token_id: H2D idx");
-            map_token_id(d_map, d_idx, d_out, nullptr);
+            map_token_id(d_map, kMapSize, d_idx, d_out, nullptr);
             check(cudaDeviceSynchronize() == cudaSuccess &&
                   cudaMemcpy(&got, d_out, sizeof(int32_t), cudaMemcpyDeviceToHost) == cudaSuccess,
                   "map_token_id: kernel + D2H");
             if (got != h_map[static_cast<size_t>(idx)]) all_exact = false;
         }
+        // Out-of-bounds indices must safely return 0 without out-of-bounds memory reads
+        bool oob_safe = true;
+        for (int32_t bad_idx : {-1, kMapSize, kMapSize + 42}) {
+            int32_t got = -1;
+            check(cudaMemcpy(d_idx, &bad_idx, sizeof(int32_t), cudaMemcpyHostToDevice) == cudaSuccess, "map_token_id: H2D oob idx");
+            map_token_id(d_map, kMapSize, d_idx, d_out, nullptr);
+            check(cudaDeviceSynchronize() == cudaSuccess &&
+                  cudaMemcpy(&got, d_out, sizeof(int32_t), cudaMemcpyDeviceToHost) == cudaSuccess,
+                  "map_token_id: oob kernel + D2H");
+            if (got != 0) oob_safe = false;
+        }
         (void) cudaFree(d_map);
         (void) cudaFree(d_idx);
         (void) cudaFree(d_out);
         check(all_exact, "map_token_id GPU lookup matches CPU reference exactly");
+        check(oob_safe, "map_token_id GPU bounds-checks out-of-range indices safely");
     }
+}
+
+void test_gpu_sidecar_e2e_parity(const std::filesystem::path& dir) {
+    int n_dev = 0;
+    if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev <= 0) return;
+
+    const uint32_t E = 256, F = 512, V = 256, DV = 64, n_taps = 3;
+    const auto syn = SyntheticSidecar::make(E, F, V, DV, n_taps, 2027);
+    const auto path = dir / "e2e_gpu_parity.mtp";
+    std::string err;
+    check(write_sidecar_file(path.string(), syn.hdr, syn.tensors(), err), "e2e GPU parity fixture written");
+
+    MtpSidecarHost host;
+    check(host.load(path.string(), E, V, 8, err), "e2e GPU parity host load");
+    MtpSidecarDevice dev;
+    check(dev.load(path.string(), E, V, 8, 0.5f, err), "e2e GPU parity device load");
+    MtpSidecarScratch scr;
+    check(scr.init(dev.header(), err), "e2e GPU parity per-session scratch init");
+
+    std::mt19937 rng(31415);
+    std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+    std::vector<uint16_t> emb_bf16(static_cast<size_t>(V) * E);
+    for (uint16_t& b : emb_bf16) b = f32_to_bf16(dist(rng));
+    std::vector<float> h_taps(static_cast<size_t>(n_taps) * E), mtp_logits(DV);
+    for (float& v : h_taps) v = dist(rng);
+    for (float& v : mtp_logits) v = dist(rng) * 2.0f;
+
+    uint16_t* d_emb_table = nullptr;
+    float *d_taps = nullptr, *d_mtp_logits = nullptr, *d_lp = nullptr;
+    int32_t *d_tok = nullptr, *d_pick = nullptr;
+    check(cudaMalloc(&d_emb_table, emb_bf16.size() * 2) == cudaSuccess &&
+          cudaMalloc(&d_taps, h_taps.size() * 4) == cudaSuccess &&
+          cudaMalloc(&d_mtp_logits, mtp_logits.size() * 4) == cudaSuccess &&
+          cudaMalloc(&d_lp, basalt::kernels::kLogprobStride * 4) == cudaSuccess &&
+          cudaMalloc(&d_tok, 4) == cudaSuccess &&
+          cudaMalloc(&d_pick, 4) == cudaSuccess,
+          "e2e GPU parity: device allocs");
+    check(cudaMemcpy(d_emb_table, emb_bf16.data(), emb_bf16.size() * 2, cudaMemcpyHostToDevice) == cudaSuccess &&
+          cudaMemcpy(d_taps, h_taps.data(), h_taps.size() * 4, cudaMemcpyHostToDevice) == cudaSuccess &&
+          cudaMemcpy(d_mtp_logits, mtp_logits.data(), mtp_logits.size() * 4, cudaMemcpyHostToDevice) == cudaSuccess,
+          "e2e GPU parity: H2D uploads");
+
+    auto emb_row_f32 = [&](int32_t tok) {
+        std::vector<float> out(E);
+        for (uint32_t i = 0; i < E; ++i) out[i] = bf16_to_f32(emb_bf16[static_cast<size_t>(tok) * E + i]);
+        return out;
+    };
+
+    // Step 0: multi-tap fusion + 50/50 MTP blend
+    const int32_t tok0 = 17;
+    std::vector<float> h_next_cpu0, logits_cpu0;
+    int32_t pick_cpu0 = -1;
+    float conf_cpu0 = 0.0f;
+    const auto emb0 = emb_row_f32(tok0);
+    host.forward_step(0, h_taps.data(), nullptr, emb0.data(), mtp_logits.data(), 0.5f,
+                      h_next_cpu0, logits_cpu0, pick_cpu0, conf_cpu0);
+
+    check(cudaMemcpy(d_tok, &tok0, 4, cudaMemcpyHostToDevice) == cudaSuccess, "e2e step 0: H2D tok");
+    dev.step_gpu(0, d_emb_table, d_tok, d_taps, d_mtp_logits, 0.5f, scr, d_pick, d_lp, nullptr);
+    int32_t pick_gpu0 = -1;
+    float lp_gpu0[basalt::kernels::kLogprobStride] = {};
+    std::vector<float> h_next_gpu0(E), logits_gpu0(DV);
+    check(cudaDeviceSynchronize() == cudaSuccess &&
+          cudaMemcpy(&pick_gpu0, d_pick, 4, cudaMemcpyDeviceToHost) == cudaSuccess &&
+          cudaMemcpy(lp_gpu0, d_lp, sizeof(lp_gpu0), cudaMemcpyDeviceToHost) == cudaSuccess &&
+          cudaMemcpy(h_next_gpu0.data(), scr.d_hnext, E * 4, cudaMemcpyDeviceToHost) == cudaSuccess &&
+          cudaMemcpy(logits_gpu0.data(), scr.d_blend, DV * 4, cudaMemcpyDeviceToHost) == cudaSuccess,
+          "e2e step 0: GPU sync + D2H");
+
+    double h_err0 = 0.0, l_err0 = 0.0;
+    for (uint32_t i = 0; i < E; ++i) h_err0 = std::max(h_err0, std::abs(static_cast<double>(h_next_gpu0[i]) - h_next_cpu0[i]));
+    for (uint32_t i = 0; i < DV; ++i) l_err0 = std::max(l_err0, std::abs(static_cast<double>(logits_gpu0[i]) - logits_cpu0[i]));
+    const float conf_gpu0 = std::exp(lp_gpu0[0]);
+    std::printf("  e2e step 0 GPU vs CPU: pick=%d/%d conf=%.5f/%.5f h_max_abs=%.3e logits_max_abs=%.3e\n",
+                pick_gpu0, pick_cpu0, conf_gpu0, conf_cpu0, h_err0, l_err0);
+    check(pick_gpu0 == pick_cpu0 && std::abs(conf_gpu0 - conf_cpu0) < 1e-4f && h_err0 < 1e-3 && l_err0 < 1e-3,
+          "e2e step 0 (multi-tap + blend) GPU matches CPU reference");
+
+    // Step 1: autoregressive continuation from scratch.d_hnext (pure EAGLE-3)
+    const int32_t tok1 = pick_gpu0;
+    std::vector<float> h_next_cpu1, logits_cpu1;
+    int32_t pick_cpu1 = -1;
+    float conf_cpu1 = 0.0f;
+    const auto emb1 = emb_row_f32(tok1);
+    host.forward_step(1, nullptr, h_next_cpu0.data(), emb1.data(), nullptr, 1.0f,
+                      h_next_cpu1, logits_cpu1, pick_cpu1, conf_cpu1);
+
+    check(cudaMemcpy(d_tok, &tok1, 4, cudaMemcpyHostToDevice) == cudaSuccess, "e2e step 1: H2D tok");
+    dev.step_gpu(1, d_emb_table, d_tok, nullptr, nullptr, 1.0f, scr, d_pick, d_lp, nullptr);
+    int32_t pick_gpu1 = -1;
+    float lp_gpu1[basalt::kernels::kLogprobStride] = {};
+    std::vector<float> h_next_gpu1(E), logits_gpu1(DV);
+    check(cudaDeviceSynchronize() == cudaSuccess &&
+          cudaMemcpy(&pick_gpu1, d_pick, 4, cudaMemcpyDeviceToHost) == cudaSuccess &&
+          cudaMemcpy(lp_gpu1, d_lp, sizeof(lp_gpu1), cudaMemcpyDeviceToHost) == cudaSuccess &&
+          cudaMemcpy(h_next_gpu1.data(), scr.d_hnext, E * 4, cudaMemcpyDeviceToHost) == cudaSuccess &&
+          cudaMemcpy(logits_gpu1.data(), scr.d_logits, DV * 4, cudaMemcpyDeviceToHost) == cudaSuccess,
+          "e2e step 1: GPU sync + D2H");
+
+    double h_err1 = 0.0, l_err1 = 0.0;
+    for (uint32_t i = 0; i < E; ++i) h_err1 = std::max(h_err1, std::abs(static_cast<double>(h_next_gpu1[i]) - h_next_cpu1[i]));
+    for (uint32_t i = 0; i < DV; ++i) l_err1 = std::max(l_err1, std::abs(static_cast<double>(logits_gpu1[i]) - logits_cpu1[i]));
+    const float conf_gpu1 = std::exp(lp_gpu1[0]);
+    std::printf("  e2e step 1 GPU vs CPU: pick=%d/%d conf=%.5f/%.5f h_max_abs=%.3e logits_max_abs=%.3e\n",
+                pick_gpu1, pick_cpu1, conf_gpu1, conf_cpu1, h_err1, l_err1);
+    check(pick_gpu1 == pick_cpu1 && std::abs(conf_gpu1 - conf_cpu1) < 1e-4f && h_err1 < 1e-3 && l_err1 < 1e-3,
+          "e2e step 1 (autoregressive continuation) GPU matches CPU reference");
+
+    (void) cudaFree(d_emb_table);
+    (void) cudaFree(d_taps);
+    (void) cudaFree(d_mtp_logits);
+    (void) cudaFree(d_lp);
+    (void) cudaFree(d_tok);
+    (void) cudaFree(d_pick);
 }
 
 }  // namespace
@@ -445,6 +572,7 @@ int main() {
     test_forward_parity_and_blending(dir);
     test_speculative_verification_and_kv_rollback(dir);
     test_gpu_kernels_parity();
+    test_gpu_sidecar_e2e_parity(dir);
     std::filesystem::remove_all(dir);
     std::printf("mistral5_mtp_sidecar_test: %s\n", g_failures == 0 ? "all passed" : "FAILED");
     return g_failures == 0 ? 0 : 1;

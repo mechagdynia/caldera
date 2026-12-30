@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -101,6 +102,7 @@ public:
     const MtpWeights* mtp() const { return mtp_ ? &mtp_w_ : nullptr; }
     const MtpSidecarDevice* sidecar() const { return sidecar_.get(); }
     bool has_drafter() const { return mtp_ || sidecar_ != nullptr; }
+    bool mtp_blend_compatible() const { return mtp_blend_compatible_; }
     const uint16_t* embedding() const { return embd_dev_; }
     const uint16_t* embedding_host() const { return embd_host_; }   ///< null when the table is in VRAM
     const Mx8& head() const { return head_; }
@@ -172,7 +174,9 @@ private:
     std::vector<BlockWeights> blocks_;
     MtpWeights mtp_w_;
     bool mtp_ = false;
+    std::optional<MtpSidecarFile> sidecar_meta_;
     std::unique_ptr<MtpSidecarDevice> sidecar_;
+    bool mtp_blend_compatible_ = false;
     int drafts_ = 0;
     std::vector<void*> dev_;
     uint16_t* embd_host_ = nullptr;
@@ -180,6 +184,7 @@ private:
     Mx8 head_;
     Mx8 dhead_;
     int32_t* dmap_ = nullptr;
+    std::vector<int32_t> dmap_host_;
     uint8_t* head_screen_ = nullptr;   // the draft head's 2-bit copy (mx_screen)
     spec::DraftCtx dctx_;              // the subset head's spare rows: after its dbase_ own
     int64_t dbase_ = 0;

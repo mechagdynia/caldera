@@ -335,6 +335,27 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
         stream_step(w.streams, pend.u, pend.u2, pend.write, pend.retain, g_.max_forget, rd, n, eps, rows, E, stream_);
         pend = {};
     };
+    const auto capture_taps = [&](size_t bi) {
+        const MtpSidecarDevice* sc = m_.sidecar();
+        if (!sc || !sc->taps_block((int) bi)) return;
+        // Flush deferred residual write so w.streams reflects the true post-block output of block `bi`.
+        step({}, {}, 0);
+        for (int t = 0; t < sc->n_taps(); ++t) {
+            if (sc->tap_layer(t) != (int) bi) continue;
+            if (window && segs_.empty() && sidecar_taps_) {
+                for (int r = 0; r < rows; ++r) {
+                    cudaMemcpyAsync(sidecar_taps_ + ((size_t) t * kRows + (size_t) r) * E,
+                                    w.streams + (size_t) r * kStreams * E, (size_t) E * 4,
+                                    cudaMemcpyDeviceToDevice, stream_);
+                }
+            } else if (!window && sidecar_h_last_ && rows > 0) {
+                // Prefill chunk: capture the last row's post-block state for the first draft after prefill.
+                cudaMemcpyAsync(sidecar_h_last_ + (size_t) t * E,
+                                w.streams + (size_t) (rows - 1) * kStreams * E, (size_t) E * 4,
+                                cudaMemcpyDeviceToDevice, stream_);
+            }
+        }
+    };
     const auto& blocks = m_.blocks();
     const size_t first = only_block < 0 ? 0 : (size_t) only_block;
     const size_t end = only_block < 0 ? blocks.size() : first + 1;
@@ -350,6 +371,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
                 mx8(w, b.down, w.ffh, rows, w.upd, false);
             }
             pend = {w.upd, nullptr, b.ffn.write, b.ffn.retain};
+            capture_taps(bi);
             continue;
         }
         if (b.moe.layer >= 0) {
@@ -379,7 +401,10 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
         if (b.b.kind == Kind::Gdp) gdp(w, b, rows, window, xq != nullptr);
         else sdsa(w, b.sdsa, caches_[(size_t) b.state], w.xa, rows, pos, keys, w.upd, xq != nullptr, b.state);
         pend = {w.upd, nullptr, b.attn.write, b.attn.retain};
-        if (b.moe.layer < 0) continue;
+        if (b.moe.layer < 0) {
+            capture_taps(bi);
+            continue;
+        }
         step({b.ffn.read, b.ffn_norm, w.xf, xq}, {}, 1);
         shared_expert(w, b.moe, w.xf, rows, w.upd, xq != nullptr);
         if (fork) {
@@ -389,18 +414,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
             moe_finish(w, b.moe, rows, true, w.routed, warm);
         }
         pend = {w.upd, w.routed, b.ffn.write, b.ffn.retain};
-        if (const MtpSidecarDevice* sc = m_.sidecar(); sc && sidecar_taps_ && window && segs_.empty()) {
-            for (int t = 0; t < sc->n_taps(); ++t) {
-                if (sc->tap_layer(t) == (int) bi) {
-                    // Tap stream 0's current hidden state for EAGLE-3 multi-layer fusion.
-                    for (int r = 0; r < rows; ++r) {
-                        cudaMemcpyAsync(sidecar_taps_ + ((size_t) t * kRows + (size_t) r) * E,
-                                        w.streams + (size_t) r * kStreams * E, (size_t) E * 4,
-                                        cudaMemcpyDeviceToDevice, stream_);
-                    }
-                }
-            }
-        }
+        capture_taps(bi);
     }
     if (only_block >= 0) {
         step({}, {}, 0);   // commit the pending residual before another chunk reuses the scratch

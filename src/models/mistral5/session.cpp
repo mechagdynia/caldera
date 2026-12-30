@@ -421,6 +421,7 @@ bool Session::init(std::string& err) {
             err = "out of device memory for the .mtp sidecar taps";
             return false;
         }
+        if (!sidecar_scr_.init(sc->header(), err)) return false;
     }
     draws_.init(g_.n_vocab, [this](size_t bytes) {
         bool k = true;

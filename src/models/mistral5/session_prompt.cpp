@@ -106,8 +106,12 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
             }
             if (const MtpSidecarDevice* sc = m_.sidecar()) {
                 for (int t = 0; t < sc->n_taps(); ++t) {
-                    cudaMemcpyAsync(sidecar_h_last_ + (size_t) t * E, h_last_, (size_t) E * 4,
-                                    cudaMemcpyDeviceToDevice, stream_);
+                    // Intermediate block taps (tap_layer >= 0) were captured in body() for the last prompt token;
+                    // only final-state taps (tap_layer < 0) read h_last_.
+                    if (sc->tap_layer(t) < 0) {
+                        cudaMemcpyAsync(sidecar_h_last_ + (size_t) t * E, h_last_, (size_t) E * 4,
+                                        cudaMemcpyDeviceToDevice, stream_);
+                    }
                 }
             }
         }

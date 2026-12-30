@@ -187,8 +187,12 @@ __global__ void blend_logits_kernel(const float* __restrict__ mtp_logits, const 
     out[i] = (1.0f - alpha) * mtp_logits[i] + alpha * e3_logits[i];
 }
 
-__global__ void map_token_id_kernel(const int32_t* __restrict__ map, const int32_t* __restrict__ idx, int32_t* __restrict__ out) {
-    if (threadIdx.x == 0 && blockIdx.x == 0) out[0] = map[idx[0]];
+__global__ void map_token_id_kernel(const int32_t* __restrict__ map, int map_size, const int32_t* __restrict__ idx,
+                                    int32_t* __restrict__ out) {
+    if (threadIdx.x == 0 && blockIdx.x == 0) {
+        const int32_t i = idx[0];
+        out[0] = (i >= 0 && i < map_size) ? map[i] : 0;
+    }
 }
 
 // ---- the DeltaProduct
@@ -995,8 +999,8 @@ void blend_logits(const float* mtp_logits, const float* e3_logits, float alpha, 
     check("blend_logits");
 }
 
-void map_token_id(const int32_t* map, const int32_t* idx, int32_t* out, void* stream) {
-    map_token_id_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(map, idx, out);
+void map_token_id(const int32_t* map, int map_size, const int32_t* idx, int32_t* out, void* stream) {
+    map_token_id_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(map, map_size, idx, out);
     check("map_token_id");
 }
 
