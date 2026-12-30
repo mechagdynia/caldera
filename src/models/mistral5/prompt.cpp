@@ -450,6 +450,17 @@ bool PromptPath::restore_tier(cudaStream_t st, std::string& err) {
         err.clear();
     }
     tier->grow();
+    if (tier->cost_policy_enabled()) {
+        const auto& cs = tier->cost_stats();
+        const int64_t lk = tier->lookups();
+        const double hit_pct = lk > 0 ? 100.0 * (double) tier->hits() / (double) lk : 0.0;
+        basalt::log::info("basalt mistral5",
+                          "cost policy: prefill experts cpu=%llu gpu=%llu, vram_hit=%.1f%%, protected=%llu, evictions=%llu",
+                          (unsigned long long) cs.prefill_cpu_experts.load(std::memory_order_relaxed),
+                          (unsigned long long) cs.prefill_gpu_experts.load(std::memory_order_relaxed), hit_pct,
+                          (unsigned long long) cs.residency_protected.load(std::memory_order_relaxed),
+                          (unsigned long long) cs.residency_evictions.load(std::memory_order_relaxed));
+    }
     if (!m_.experts()->prompt_begin(st, err)) return false;
     if (cudaStreamSynchronize(st) == cudaSuccess) return true;
     err = "cannot restore the expert tables after the prompt";
@@ -717,6 +728,8 @@ void PromptPath::experts(int l, const float* lat, const int32_t* ids, int rows, 
     const Geometry& g = m_.geo();
     const int NE = g.n_expert, LT = g.n_latent;
     const bool lat_f16 = feed(lat, rows, LT, st);
+    if (m_.tier() && m_.tier()->cost_policy_enabled() && (size_t) l < ram_.size())
+        m_.tier()->cost_stats().prefill_gpu_experts.fetch_add(ram_[(size_t) l].size(), std::memory_order_relaxed);
     if (staging_) cudaStreamWaitEvent(st, copied_[l & 1], 0);
     expert_products(g, eb_, reinterpret_cast<const unsigned long long*>(up_ptrs_ + (size_t) l * NE),
                     reinterpret_cast<const unsigned long long*>(dn_ptrs_ + (size_t) l * NE), act_, rows, ids, rows,

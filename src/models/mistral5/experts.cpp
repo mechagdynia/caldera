@@ -153,6 +153,8 @@ struct TierExperts::Impl {
         for (int r = 0; r < rows; ++r)
             if (quant[(size_t) r]) cpu::native_quant_act(f, x_m + (size_t) r * width, acts + (size_t) r * cpu::kNativeActBytes);
         if (nj > 0) {
+            if (tier->cost_policy_enabled() && tier->prefill_active())
+                tier->cost_stats().prefill_cpu_experts.fetch_add((uint64_t) nj, std::memory_order_relaxed);
             tier->pool()->start_split_multi_native(f, jobs.data(), nj);
             tier->pool()->finish_split_multi_native();
         }

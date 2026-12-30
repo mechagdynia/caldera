@@ -553,8 +553,11 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
             if (tier_->locate((int) l, e).dev == nullptr) off_card += pack_.experts[l].blob_bytes;
     const double gbps = req.reproducible ? 0.0 : core::probe_h2d_gbps();
     prompt_chunk_from_ = chunk_from_rows(off_card, gbps);
-    basalt::log::info("basalt mistral5", "prompt reads of more than %d rows run as chunks (%.1f GB of experts off the card, %.1f GB/s to it)",
-                      prompt_chunk_from_, (double) off_card / 1e9, gbps);
+    if (tier_->cost_policy_enabled())
+        prompt_chunk_from_ = core::policy::cost_based_chunk_from(off_card, gbps, prompt_chunk_from_);
+    basalt::log::info("basalt mistral5", "prompt reads of more than %d rows run as chunks (%.1f GB of experts off the card, %.1f GB/s to it%s)",
+                      prompt_chunk_from_, (double) off_card / 1e9, gbps,
+                      tier_->cost_policy_enabled() ? ", cost policy on" : "");
     if (dmap_) {   // the head's rows are on the card now
         kernels::gather_rows(head_.w, (int64_t) mx8_bytes(1, head_.K), dmap_, dhead_.rows, const_cast<uint8_t*>(dhead_.w), nullptr);
         if (cudaDeviceSynchronize() != cudaSuccess) return {model::Status::Error, "mistral5: the draft head's rows did not copy"};

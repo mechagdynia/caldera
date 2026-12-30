@@ -758,6 +758,7 @@ bool ExpertTier::attach(std::string& err) {
     promoted_ = 0;
     if (!plan_ext(err) || !open_route(err)) return false;   // after the RAM tier is pinned: its registration takes VRAM too
     open_fetch_scratch();
+    cost_policy_enabled_ = core::policy::expert_cost_policy_enabled() && offloaded() > 0;
     return true;
 }
 
@@ -1889,11 +1890,20 @@ void ExpertTier::promote(int layer, const Lookup& lk) {
             } else {
                 const int32_t vo = owner_[(size_t) vs];
                 const int lv = vo >= 0 ? looks_[(size_t) layer * n_expert_ + vo] : 0;
-                if ((int) looks_[(size_t) layer * n_expert_ + lk.experts[i]] < lv + s_.admit_margin) continue;
+                const uint32_t cand_looks = looks_[(size_t) layer * n_expert_ + lk.experts[i]];
+                if (cost_policy_enabled_ &&
+                    core::policy::protect_from_prefill_eviction((uint32_t) std::max(lv, 0), cand_looks, prefill_active_)) {
+                    cost_stats_.residency_protected.fetch_add(1, std::memory_order_relaxed);
+                    continue;
+                }
+                if ((int) cand_looks < lv + s_.admit_margin) continue;
             }
         }
-        if (!move_to_peer(layer, lk.experts[i], lk.host[i]))
-            claim(layer, lk.experts[i], lk.host[i], copy_stream_, /*homes_too=*/true, /*whole=*/false, /*later=*/true);
+        if (!move_to_peer(layer, lk.experts[i], lk.host[i])) {
+            if (claim(layer, lk.experts[i], lk.host[i], copy_stream_, /*homes_too=*/true, /*whole=*/false, /*later=*/true) >= 0 &&
+                cost_policy_enabled_)
+                cost_stats_.residency_evictions.fetch_add(1, std::memory_order_relaxed);
+        }
     }
 }
 
@@ -1905,7 +1915,13 @@ void ExpertTier::recall(int layer, int64_t lo, int64_t n) {
         if (o >= 0 && std::find(r.begin(), r.end(), o) == r.end()) r.push_back(o);
     }
     const size_t base = (size_t) layer * n_expert_;
-    std::stable_sort(r.begin(), r.end(), [&](int32_t a, int32_t b) { return stamp_[base + a] > stamp_[base + b]; });
+    if (cost_policy_enabled_ && !looks_.empty()) {
+        std::stable_sort(r.begin(), r.end(), [&](int32_t a, int32_t b) {
+            return core::policy::is_hotter_expert(looks_[base + a], stamp_[base + a], looks_[base + b], stamp_[base + b]);
+        });
+    } else {
+        std::stable_sort(r.begin(), r.end(), [&](int32_t a, int32_t b) { return stamp_[base + a] > stamp_[base + b]; });
+    }
 }
 
 bool ExpertTier::recalled() const {
@@ -2133,6 +2149,10 @@ void ExpertTier::keep_hottest(const std::vector<int64_t>& keep) {
             if (owner_[(size_t) s] >= 0) held.push_back((int32_t) s);
         std::stable_sort(held.begin(), held.end(), [&](int32_t a, int32_t b) {
             const int ea = owner_[(size_t) a], eb = owner_[(size_t) b];
+            if (cost_policy_enabled_ && !looks_.empty()) {
+                const uint32_t la = looks_[base + ea], lb = looks_[base + eb];
+                if (la != lb) return la > lb;
+            }
             const uint64_t sa = stamp_[base + ea], sb = stamp_[base + eb];
             return sa != sb ? sa > sb : ea < eb;
         });
