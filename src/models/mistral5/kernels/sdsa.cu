@@ -70,12 +70,17 @@ __device__ float fp8_group(const float (&x)[4], uint8_t* codes, int lane) {
 
 __device__ float int8_group(const float (&x)[4], uint8_t* codes, int lane) {
     float a = 0.f;
+    float xf[4];
 #pragma unroll
-    for (int i = 0; i < 4; ++i) a = fmaxf(a, fabsf(x[i]));
-    const float s = warp_max(a) / 127.0f;
-    const float inv = s == 0.0f ? 0.0f : 1.0f / s;
+    for (int i = 0; i < 4; ++i) {
+        xf[i] = isfinite(x[i]) ? x[i] : 0.f;
+        a = fmaxf(a, fabsf(xf[i]));
+    }
+    const float wmax = warp_max(a);
+    const float s = isfinite(wmax) ? wmax / 127.0f : 0.0f;
+    const float inv = s > 0.0f ? 1.0f / s : 0.0f;
 #pragma unroll
-    for (int i = 0; i < 4; ++i) codes[lane + 32 * i] = (uint8_t) (int8_t) fmaxf(-127.0f, fminf(127.0f, rintf(x[i] * inv)));
+    for (int i = 0; i < 4; ++i) codes[lane + 32 * i] = (uint8_t) (int8_t) fmaxf(-127.0f, fminf(127.0f, rintf(xf[i] * inv)));
     return s;
 }
 

@@ -4,6 +4,7 @@
 #pragma once
 
 #include "basalt/kernels/kv_fp4.cuh"
+#include "basalt/kernels/q8_1_finite.hpp"
 #include "basalt/models/inkling2/kernels.hpp"
 
 #include <cuda_fp16.h>
@@ -25,10 +26,10 @@ __device__ __forceinline__ float warp_max(float v) {
 __device__ __forceinline__ void int8_scales(const float (&v)[4], float f, int lane, float (&scale)[2]) {
     float a = 0.f;
 #pragma unroll
-    for (int u = 0; u < 4; ++u) a = fmaxf(a, fabsf(v[u] * f));
+    for (int u = 0; u < 4; ++u) a = fmaxf(a, fabsf(basalt::kernels::q8_1_finite(v[u] * f)));
 #pragma unroll
     for (int m = 8; m; m >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, m));
-    scale[lane >> 4] = __half2float(__float2half_rn(a / 127.f));
+    scale[lane >> 4] = basalt::kernels::q8_group_quant(a).sf;
 }
 
 __device__ __forceinline__ float tau_of(int p, float floor_, float alpha) {
@@ -161,10 +162,12 @@ __device__ __forceinline__ void store_kv(void* row, bool fp8, bool int8, size_t 
     if (int8) {
         const int group = (int) idx / 64;
         const float s = scale[group];
-        const int q = s > 0.f ? max(-127, min(127, __float2int_rn(v / s))) : 0;
+        const float vf = basalt::kernels::q8_1_finite(v);
+        const int qcap = s > 0.f ? (int) fminf(127.f, floorf(__fdiv_rn(basalt::kernels::kHalfMax, s))) : 0;
+        const int q = s > 0.f ? max(-qcap, min(qcap, __float2int_rn(vf / s))) : 0;
         static_cast<int8_t*>(row)[idx] = (int8_t) q;
         if (lane == group * 16)
-            reinterpret_cast<__half*>(static_cast<uint8_t*>(row) + kHeadDim)[group] = __float2half_rn(s);
+            reinterpret_cast<uint16_t*>(static_cast<uint8_t*>(row) + kHeadDim)[group] = basalt::kernels::f16_from_f32(s);
         if (idx == kHeadDim - 1)   // the last channel writes the row padding as zeros
             for (int b = kHeadDim + 4; b < kKvInt8RowBytes; b += 4) *reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(row) + b) = 0u;
     } else if (fp8) {

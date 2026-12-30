@@ -8,11 +8,14 @@
 // stays NaN (the comparisons are false for it), so DBG_NAN still sees one.
 #pragma once
 
+#if defined(__CUDACC__) || defined(__HIPCC__)
 #include "basalt/gpu/runtime.hpp"
 #if !defined(BASALT_BACKEND_HIP)
 #include <cuda_fp16.h>
 #endif
+#endif
 
+#include <cmath>
 #include <cstdint>
 
 #include "basalt/kernels/f16_bits.hpp"
@@ -21,7 +24,7 @@ namespace basalt::kernels {
 
 constexpr float kHalfMax = 65504.0f;
 
-__device__ __forceinline__ float q8_1_finite(const float v) {
+F16_HD inline float q8_1_finite(const float v) {
     return fabsf(v) > kHalfMax ? copysignf(kHalfMax, v) : v;
 }
 
@@ -34,22 +37,34 @@ struct q8_group {
     int qcap;         // the largest code whose dequantized value stays finite
 };
 
-__device__ __forceinline__ q8_group q8_group_quant(const float amax) {
-    const uint16_t sbits = amax > 0.0f ? f16_from_f32(fminf(__fdiv_rn(amax, 127.0f), kHalfMax)) : 0;
+F16_HD inline q8_group q8_group_quant(const float amax) {
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+    const float div_scale = __fdiv_rn(amax, 127.0f);
+#else
+    const float div_scale = amax / 127.0f;
+#endif
+    const uint16_t sbits = amax > 0.0f ? f16_from_f32(fminf(div_scale, kHalfMax)) : 0;
     const float sf = f32_from_f16(sbits);
-    const int qcap = sf > 0.0f ? (int) fminf(127.0f, floorf(__fdiv_rn(kHalfMax, sf))) : 0;
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+    const float div_cap = sf > 0.0f ? __fdiv_rn(kHalfMax, sf) : 0.0f;
+#else
+    const float div_cap = sf > 0.0f ? (kHalfMax / sf) : 0.0f;
+#endif
+    const int qcap = sf > 0.0f ? (int) fminf(127.0f, floorf(div_cap)) : 0;
     return {sbits, sf, qcap};
 }
 
 /// The block's quantized value of `xi` for the (finite) scale `d`; `amax` = 0 is an all-zero block.
-__device__ __forceinline__ int8_t q8_1_quant(const float xi, const float d, const float amax) {
+F16_HD inline int8_t q8_1_quant(const float xi, const float d, const float amax) {
     if (amax == 0.0f) return 0;
     const float q = roundf(xi / d);
     return (int8_t) (q > 127.0f ? 127.0f : q < -127.0f ? -127.0f : q);
 }
 
+#if defined(__CUDACC__) || defined(__HIPCC__)
 __device__ __forceinline__ half2 q8_1_ds(const float d, const float sum) {
     return make_half2(__float2half(q8_1_finite(d)), __float2half(q8_1_finite(sum)));
 }
+#endif
 
 }  // namespace basalt::kernels

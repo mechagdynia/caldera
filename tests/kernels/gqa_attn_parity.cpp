@@ -1249,6 +1249,51 @@ int main(int argc, char** argv) {
         std::printf("decode kernel bits against the frozen hashes: %s\n", frozen_ok ? "identical" : "DIFFERENT");
         if (!frozen_ok) ++fails;
     }
+    {   // INT8 KV group-scale poisoning guard (#1999): extreme (> 8.32e6) and +/-Inf K/V lanes must store finite
+        // fp16 scales and produce all-finite decode attention outputs (never 0 * Inf = NaN).
+        constexpr int PNH = 4, PNKV = 2, PHD = 128, PCAP = 4;
+        std::vector<float> hq((size_t) PNH * PHD, 0.25f), hk((size_t) PNKV * PHD, 1.0f), hv((size_t) PNKV * PHD, 0.5f);
+        hk[0] = 1e7f;
+        hk[1] = std::numeric_limits<float>::infinity();
+        hv[0] = -1e7f;
+        hv[1] = -std::numeric_limits<float>::infinity();
+        for (int d = 64; d < 128; ++d) { hk[d] = 0.0f; hv[d] = 0.0f; }   // zero group
+        float *dq = dev<float>(hq.size()), *dk = dev<float>(hk.size()), *dv = dev<float>(hv.size());
+        float *dqout = dev<float>(hq.size()), *dout = dev<float>(hq.size());
+        int32_t hpos[3] = {0, 0, 0};
+        int32_t* dpos = dev<int32_t>(3);
+        ck(cudaMemcpy(dq, hq.data(), hq.size() * 4, cudaMemcpyHostToDevice), "copy");
+        ck(cudaMemcpy(dk, hk.data(), hk.size() * 4, cudaMemcpyHostToDevice), "copy");
+        ck(cudaMemcpy(dv, hv.data(), hv.size() * 4, cudaMemcpyHostToDevice), "copy");
+        ck(cudaMemcpy(dpos, hpos, sizeof hpos, cudaMemcpyHostToDevice), "copy");
+        basalt::kernels::KvInt8 pq8;
+        const size_t n_elem = (size_t) PCAP * PNKV * PHD, n_sc = n_elem / 64;
+        ck(cudaMalloc(&pq8.k, n_elem), "malloc");
+        ck(cudaMalloc(&pq8.v, n_elem), "malloc");
+        ck(cudaMalloc(&pq8.ks, n_sc * 2), "malloc");
+        ck(cudaMalloc(&pq8.vs, n_sc * 2), "malloc");
+        basalt::kernels::RopeSpec rope;
+        rope.rot = 0;
+        basalt::kernels::attn_qk_prepare(dq, dk, dv, nullptr, nullptr, 1e-6f, rope, dpos, 1, PNH, PNKV, dqout, nullptr, nullptr, 0,
+                                         nullptr, PHD, false, PCAP, nullptr, pq8);
+        std::vector<uint16_t> hks(n_sc), hvs(n_sc);
+        ck(cudaMemcpy(hks.data(), pq8.ks, n_sc * 2, cudaMemcpyDeviceToHost), "copy");
+        ck(cudaMemcpy(hvs.data(), pq8.vs, n_sc * 2, cudaMemcpyDeviceToHost), "copy");
+        bool scales_finite = true;
+        for (size_t i = 0; i < (size_t) PNKV * (PHD / 64); ++i)
+            scales_finite &= ((hks[i] & 0x7c00u) != 0x7c00u) && ((hvs[i] & 0x7c00u) != 0x7c00u);
+        float* pscr = dev<float>(basalt::kernels::gqa_decode_scratch_floats(PNH, PHD, PCAP));
+        basalt::kernels::gqa_decode_attn(dqout, nullptr, nullptr, PNH, PNKV, 0, 1, pscr, PCAP, dout, nullptr, nullptr, pq8);
+        std::vector<float> ho(hq.size());
+        ck(cudaMemcpy(ho.data(), dout, ho.size() * 4, cudaMemcpyDeviceToHost), "copy");
+        bool out_finite = true;
+        for (float x : ho) out_finite &= std::isfinite(x);
+        std::printf("int8 group-scale poisoning guard: scales_finite=%d out_finite=%d\n", (int) scales_finite, (int) out_finite);
+        if (!scales_finite || !out_finite) ++fails;
+        cudaFree(pscr);
+        cudaFree(pq8.k); cudaFree(pq8.v); cudaFree(pq8.ks); cudaFree(pq8.vs);
+        cudaFree(dq); cudaFree(dk); cudaFree(dv); cudaFree(dqout); cudaFree(dout); cudaFree(dpos);
+    }
     std::printf("%s\n", fails ? "FAIL" : "PASS");
     return fails ? 1 : 0;
 }

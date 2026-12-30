@@ -397,8 +397,10 @@ __global__ void __launch_bounds__(128, HD == 128 ? 3 : (NTL == 2 ? 2 : 1))
                                      kv_head(reinterpret_cast<const uint8_t*>(c8.vs), c8.cs, ce, n_kv, kvh, HD / 16)[d8 / 16]);
                 } else if constexpr (I8) {
                     const KvInt8& c8 = far_kv ? fr.q8 : q8;
-                    const float sk = __half2float(__ushort_as_half(kv_head((const uint16_t*) c8.ks, c8.cs, ce, n_kv, kvh, HD / 64)[d8 / 64]));
-                    const float sv = __half2float(__ushort_as_half(kv_head((const uint16_t*) c8.vs, c8.cs, ce, n_kv, kvh, HD / 64)[d8 / 64]));
+                    const float sk_raw = __half2float(__ushort_as_half(kv_head((const uint16_t*) c8.ks, c8.cs, ce, n_kv, kvh, HD / 64)[d8 / 64]));
+                    const float sv_raw = __half2float(__ushort_as_half(kv_head((const uint16_t*) c8.vs, c8.cs, ce, n_kv, kvh, HD / 64)[d8 / 64]));
+                    const float sk = isfinite(sk_raw) ? sk_raw : 0.0f;
+                    const float sv = isfinite(sv_raw) ? sv_raw : 0.0f;
                     int8_t kb[8], vb[8];
                     *reinterpret_cast<int2*>(kb) = *reinterpret_cast<const int2*>(kv_head((const int8_t*) c8.k, c8.cs, ce, n_kv, kvh, HD) + d8);
                     *reinterpret_cast<int2*>(vb) = *reinterpret_cast<const int2*>(kv_head((const int8_t*) c8.v, c8.cs, ce, n_kv, kvh, HD) + d8);
@@ -469,8 +471,10 @@ __global__ void __launch_bounds__(128, HD == 128 ? 3 : (NTL == 2 ? 2 : 1))
                     kw = kv4_decode8(pk[j].x, psk[j]);
                     vw = kv4_decode8(pv[j].x, psv[j]);
                 } else if constexpr (I8) {
-                    const float sk = __half2float(__ushort_as_half(psk[j]));
-                    const float sv = __half2float(__ushort_as_half(psv[j]));
+                    const float sk_raw = __half2float(__ushort_as_half(psk[j]));
+                    const float sv_raw = __half2float(__ushort_as_half(psv[j]));
+                    const float sk = isfinite(sk_raw) ? sk_raw : 0.0f;
+                    const float sv = isfinite(sv_raw) ? sv_raw : 0.0f;
                     int8_t kb[8], vb[8];
                     *reinterpret_cast<uint2*>(kb) = pk[j];
                     *reinterpret_cast<uint2*>(vb) = pv[j];
@@ -1596,7 +1600,8 @@ __global__ void __launch_bounds__(W * 32, 1) prompt_i8_kernel(const IO* __restri
 #else
                     const int key_j = n16 * 16 + lh + 2 * j;
 #endif
-                    s[n16][j] = fmaf(qsc * h2f(ks_s[key_j * G4 + grp]), (float) ci[j], s[n16][j]);
+                    const float ks_raw = h2f(ks_s[key_j * G4 + grp]);
+                    s[n16][j] = fmaf(qsc * (isfinite(ks_raw) ? ks_raw : 0.0f), (float) ci[j], s[n16][j]);
                 }
 #if defined(BASALT_HIP_GFX11)
                 __builtin_amdgcn_sched_barrier(0);
@@ -1837,7 +1842,8 @@ __global__ void __launch_bounds__(W * 32, 1) prompt_i8_kernel(const IO* __restri
                     mma16832_s8(c, af[kk][0], af[kk][1], af[kk][2], af[kk][3], b0, b1);
                 }
                 const int ka = n * 8 + 2 * tq;
-                const float ks0 = h2f(ks_s[ka * G4 + grp]), ks1 = h2f(ks_s[(ka + 1) * G4 + grp]);
+                const float ks0_raw = h2f(ks_s[ka * G4 + grp]), ks1_raw = h2f(ks_s[(ka + 1) * G4 + grp]);
+                const float ks0 = isfinite(ks0_raw) ? ks0_raw : 0.0f, ks1 = isfinite(ks1_raw) ? ks1_raw : 0.0f;
                 s[n][0] = fmaf(qsr[0][grp] * ks0, (float) c[0], s[n][0]);
                 s[n][1] = fmaf(qsr[0][grp] * ks1, (float) c[1], s[n][1]);
                 s[n][2] = fmaf(qsr[1][grp] * ks0, (float) c[2], s[n][2]);
@@ -1894,9 +1900,9 @@ __global__ void __launch_bounds__(W * 32, 1) prompt_i8_kernel(const IO* __restri
 #pragma unroll
             for (int j = 0; j < KS; ++j) {
                 const int key = j * 16 + 2 * tq;
-                const __half2 lo = __halves2half2(__ushort_as_half(vs_s[key * G4 + grp]), __ushort_as_half(vs_s[(key + 1) * G4 + grp]));
-                const __half2 hi = __halves2half2(__ushort_as_half(vs_s[(key + 8) * G4 + grp]),
-                                                  __ushort_as_half(vs_s[(key + 9) * G4 + grp]));
+                const auto finite_h = [](uint16_t b) { return (b & 0x7c00u) == 0x7c00u ? __float2half(0.0f) : __ushort_as_half(b); };
+                const __half2 lo = __halves2half2(finite_h(vs_s[key * G4 + grp]), finite_h(vs_s[(key + 1) * G4 + grp]));
+                const __half2 hi = __halves2half2(finite_h(vs_s[(key + 8) * G4 + grp]), finite_h(vs_s[(key + 9) * G4 + grp]));
                 prod[j][0] = __hmul2(*reinterpret_cast<const __half2*>(&pa[j][0]), lo);
                 prod[j][1] = __hmul2(*reinterpret_cast<const __half2*>(&pa[j][1]), lo);
                 prod[j][2] = __hmul2(*reinterpret_cast<const __half2*>(&pa[j][2]), hi);
