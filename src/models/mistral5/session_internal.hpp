@@ -243,11 +243,14 @@ private:
     void bf16(const uint16_t* w, int64_t n_out, int64_t K, const float* x, int rows, float* y, int64_t ld_y);
     void body(Work& w, int rows, int head, int64_t keys, bool window, int only_block = -1);
     // `xq`: the input's q8_1 codes are in w.xq already (a window's stream_step wrote them)
-    void gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq);
+    void gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq, const BesideArgs* beside = nullptr,
+             bool* beside_ran = nullptr);
     void sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows, const int32_t* pos, int64_t keys,
-              float* out, bool xq = false, int state = -1);
+              float* out, bool xq = false, int state = -1, const BesideArgs* beside = nullptr,
+              bool* beside_ran = nullptr);
     void sdsa_keys(Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows, const int32_t* pos,
-                   bool keys_only, bool xq = false, int state = -1);
+                   bool keys_only, bool xq = false, int state = -1, const BesideArgs* beside = nullptr,
+                   bool* beside_ran = nullptr);
     void moe(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring, float* out);
     void moe_start(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring);
     void moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, float* out, const Mx8* warm = nullptr,

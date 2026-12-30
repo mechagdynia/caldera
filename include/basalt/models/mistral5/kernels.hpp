@@ -361,4 +361,32 @@ void v_unfold2(const uint16_t* x, int gx, int gy, int w, uint16_t* out, void* st
 /// gelu (tanh form) of fp32 rows to BF16.
 void v_gelu_bf16(const float* x, int64_t count, uint16_t* out, void* stream);
 
+/// Parameters for fused `beside` resident-only MXFP4 W1 + capped ReLU^2 + q8_1 quantization inside a mixer launch.
+/// Writes q8_1 blocks directly into `hq` in grouped-entry order matching `mxfp4_down_col`.
+struct BesideArgs {
+    const unsigned long long* grp_ptr = nullptr;   // [cap_groups] device blob pointers from moe_plan
+    const int32_t* grp_start = nullptr;            // [cap_groups + 1] group entry offsets from moe_plan
+    const int32_t* n_groups = nullptr;             // [1] active resident group count from moe_plan
+    const int32_t* ent_tok = nullptr;              // [cap_entries] token row per grouped entry from moe_plan
+    const void* exq = nullptr;                     // [rows][n_embd / 32] q8_1 latent inputs
+    void* hq = nullptr;                            // [cap_entries][n_ff / 32] q8_1 hidden outputs for mxfp4_down_col
+    int rows = 0;                                  // decode window rows (1..4)
+    int k = 0;                                     // routed experts per token
+    int n_embd = 0;                                // latent width (multiple of 32, 768 for Mistral 5)
+    int n_ff = 0;                                  // expert hidden width (multiple of 32, 4096 for Mistral 5)
+    float relu2_cap = 0.0f;                        // capped squared-ReLU cap
+};
+
+/// Fused GDP scan + resident-only MXFP4 W1/ReLU^2/q8_1 `beside` launch on HIP wave32.
+/// Returns true if launched; false -> caller runs separate `gdp_scan` + `decode_own`.
+bool gdp_scan_beside(const float* conv, const float* ab, int64_t ld_ab, const float* state, float* state_out, int rows,
+                     const GdpShape& s, float* out, const BesideArgs& beside, void* stream);
+
+/// Fused SDSA `kv_store` + `idx_prepare` + resident-only MXFP4 W1/ReLU^2/q8_1 `beside` launch on HIP wave32.
+/// Returns true if launched; false -> caller runs separate `kv_store` + `idx_prepare` + `decode_own`.
+bool sdsa_prep_beside(const float* k, const float* v, int64_t ld_kv,
+                      const float* iq, const float* kw, int64_t ld_kw, const float* k_norm, const float* k_bias,
+                      float eps, const int32_t* pos, int rows, int heads, float head_scale, const SdsaCache& c,
+                      float* qf, float* qw, const BesideArgs& beside, void* stream);
+
 }  // namespace basalt::models::mistral5

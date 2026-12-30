@@ -3,6 +3,7 @@
 // its bits do not depend on the rows beside it.
 #include "basalt/models/mistral5/kernels.hpp"
 #include "basalt/kernels/pdl.hpp"
+#include "beside.cuh"
 #include "sdsa_attend.cuh"
 #include "sdsa_attend_gfx12.cuh"
 #include "sdsa_topk.cuh"
@@ -164,6 +165,24 @@ __global__ void idx_prepare_kernel(const float* __restrict__ q, const float* __r
     bk::pdl_wait();
     idx_prepare_stage(q, kw, ld_kw, kn, kb, eps, pos, heads, head_scale, idx, cs, qf, qw);
 }
+
+#if defined(__HIPCC__)
+__global__ void __launch_bounds__(kBesideThreads) sdsa_prep_beside_kernel(
+    const float* __restrict__ k, const float* __restrict__ v, int64_t ld_kv, uint8_t* __restrict__ kv_cache,
+    int64_t kv_cs, int kv_fmt, const float* __restrict__ q, const float* __restrict__ kw, int64_t ld_kw,
+    const float* __restrict__ kn, const float* __restrict__ kb, float eps, const int32_t* __restrict__ pos,
+    int rows, int heads, float head_scale, uint8_t* __restrict__ idx_cache, int64_t idx_cs, float* __restrict__ qf,
+    float* __restrict__ qw, BesideArgs beside) {
+    bk::pdl_wait();
+    if ((int) blockIdx.x < rows) {
+        if ((int) threadIdx.x < 128) kv_store_stage(k, v, ld_kv, pos, kv_cache, kv_cs, kv_fmt);
+        if ((int) threadIdx.x < 32 * (heads + 1))
+            idx_prepare_stage(q, kw, ld_kw, kn, kb, eps, pos, heads, head_scale, idx_cache, idx_cs, qf, qw);
+    } else {
+        beside_mxfp4_up_relu2_q8_1(beside, rows);
+    }
+}
+#endif
 
 __device__ __forceinline__ void mma_e4m3(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
 #if defined(__HIPCC__)
@@ -913,6 +932,29 @@ void idx_prepare(const float* q, const float* kw, int64_t ld_kw, const float* k_
     bk::launch_pdl(idx_prepare_kernel, dim3(rows), dim3(32 * (heads + 1)), 0, (cudaStream_t) stream, q, kw, ld_kw, k_norm,
                    k_bias, eps, pos, heads, head_scale, c.idx, idx_stride(c), qf, qw);
     check("idx_prepare");
+}
+
+bool sdsa_prep_beside(const float* k, const float* v, int64_t ld_kv,
+                      const float* iq, const float* kw, int64_t ld_kw, const float* k_norm, const float* k_bias,
+                      float eps, const int32_t* pos, int rows, int heads, float head_scale, const SdsaCache& c,
+                      float* qf, float* qw, const BesideArgs& beside, void* stream) {
+#if defined(__HIPCC__)
+    if (rows <= 0 || heads < 0 || heads > 7) return false;   // 32 * (heads + 1) <= 256
+    const int beside_ctas = beside_grid_ctas(beside.rows, beside.k, beside.n_ff);
+    if (beside_ctas <= 0 || (beside.n_embd % 32) != 0 || !beside.grp_ptr || !beside.grp_start || !beside.n_groups ||
+        !beside.ent_tok || !beside.exq || !beside.hq)
+        return false;
+    bk::launch_pdl(sdsa_prep_beside_kernel, dim3((unsigned) (rows + beside_ctas)), dim3(kBesideThreads), 0,
+                   (cudaStream_t) stream, k, v, ld_kv, c.kv, kv_stride(c), (int) c.fmt, iq, kw, ld_kw, k_norm, k_bias,
+                   eps, pos, rows, heads, head_scale, c.idx, idx_stride(c), qf, qw, beside);
+    check("sdsa_prep_beside");
+    return true;
+#else
+    (void) k; (void) v; (void) ld_kv; (void) iq; (void) kw; (void) ld_kw; (void) k_norm; (void) k_bias;
+    (void) eps; (void) pos; (void) rows; (void) heads; (void) head_scale; (void) c; (void) qf; (void) qw;
+    (void) beside; (void) stream;
+    return false;
+#endif
 }
 
 namespace {

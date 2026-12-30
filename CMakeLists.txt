@@ -1951,6 +1951,11 @@ if(Python3_Interpreter_FOUND)
     target_include_directories(mistral5_mqa_gfx12_test PRIVATE src include)
     target_link_libraries(mistral5_mqa_gfx12_test PRIVATE warnings)
     basalt_cpu_test(NAME mistral5_mqa_gfx12_test COMMAND mistral5_mqa_gfx12_test)
+
+    add_executable(mistral5_beside_test tests/models/mistral5/beside_test.cpp)
+    target_include_directories(mistral5_beside_test PRIVATE src include)
+    target_link_libraries(mistral5_beside_test PRIVATE warnings)
+    basalt_cpu_test(NAME mistral5_beside_test COMMAND mistral5_beside_test)
   endif()
   # the flag tests start the executable, which cannot start on the hosted Windows runner (no cuBLAS runtime DLL,
   # as for version_flag_test); the Linux run covers the flags for every platform

@@ -406,6 +406,82 @@ void test_gdp() {
                  d_o1 + (size_t) r * H * kGdpV, nullptr);
     expect(host(d_o1, oref.size()) == out, "gdp_scan row by row is bitwise the call");
     expect(host(d_S1, S.size()) == host(d_S, S.size()), "gdp_scan state row by row is bitwise the call");
+    {   // gdp_scan_beside + sdsa_prep_beside: mixer outputs are bitwise separate launches and both beside W1 paths match.
+        const int br = 2, bk = 4, bn_embd = 64, bn_ff = 64;
+        const size_t blob_bytes = (size_t) bn_ff * (size_t) (bn_embd / 32) * 17;
+        std::vector<uint8_t> blob0(blob_bytes), blob1(blob_bytes);
+        for (size_t i = 0; i < blob_bytes; ++i) {
+            blob0[i] = (uint8_t) ((i * 37u + 11u) & 0xffu);
+            blob1[i] = (uint8_t) ((i * 53u + 29u) & 0xffu);
+        }
+        // Keep E8M0 scale bytes in a benign range [120..130].
+        for (size_t b = 0; b < blob_bytes; b += 17) blob0[b] = 126, blob1[b] = 125;
+        uint8_t *d_b0 = dev(blob0), *d_b1 = dev(blob1);
+        const std::vector<unsigned long long> h_ptr = {(unsigned long long) d_b0, (unsigned long long) d_b1};
+        const std::vector<int32_t> h_start = {0, 2, 3};   // 3 resident entries across 2 groups (5 cold skipped)
+        const std::vector<int32_t> h_ng = {2};
+        const std::vector<int32_t> h_tok = {0, 1, 1};
+        auto* d_ptr = dev(h_ptr);
+        auto* d_start = dev(h_start);
+        auto* d_ng = dev(h_ng);
+        auto* d_tok = dev(h_tok);
+        auto h_x = rnd((size_t) br * bn_embd, -1.f, 1.f, 901);
+        float* d_bx = dev(h_x);
+        const size_t exq_b = (size_t) br * (size_t) (bn_embd / 32) * 36;
+        const size_t hq_b = (size_t) (br * bk) * (size_t) (bn_ff / 32) * 36;
+        uint8_t *d_exq = zeros<uint8_t>(exq_b), *d_hq_g = zeros<uint8_t>(hq_b), *d_hq_s = zeros<uint8_t>(hq_b);
+        basalt::kernels::native_quantize_q8_1(d_bx, d_exq, bn_embd, br, nullptr);
+        BesideArgs ba{d_ptr, d_start, d_ng, d_tok, d_exq, d_hq_g, br, bk, bn_embd, bn_ff, 7.0f};
+
+        float *d_Sg = dev(S0), *d_og = zeros<float>((size_t) br * H * kGdpV);
+        float *d_Sr = dev(S0), *d_or = zeros<float>((size_t) br * H * kGdpV);
+        gdp_scan(d_conv, d_ab, ABW, d_Sr, d_Sr, br, s, d_or, nullptr);
+        const bool g_ran = gdp_scan_beside(d_conv, d_ab, ABW, d_Sg, d_Sg, br, s, d_og, ba, nullptr);
+        if (g_ran) {
+            expect(host(d_og, (size_t) br * H * kGdpV) == host(d_or, (size_t) br * H * kGdpV),
+                   "gdp_scan_beside output is bitwise gdp_scan");
+            expect(host(d_Sg, S.size()) == host(d_Sr, S.size()), "gdp_scan_beside state is bitwise gdp_scan");
+        }
+
+        // sdsa_prep_beside: verify kv_store + idx_prepare outputs match separate launches AND hq matches gdp_scan_beside.
+        const int64_t ld_kv = 2 * kSdsaHeadDim, ld_kw = kIdxDim + 4;
+        const int64_t kv_cs = kv_row_bytes(KvFmt::Int8), idx_cs = kIdxRowBytes;
+        auto h_kv_in = rnd((size_t) br * ld_kv, -1.f, 1.f, 902);
+        auto h_iq = rnd((size_t) br * 4 * kIdxDim, -1.f, 1.f, 903);
+        auto h_kw = rnd((size_t) br * ld_kw, -1.f, 1.f, 904);
+        auto h_kn = rnd(kIdxDim, 0.5f, 1.5f, 905), h_kb = rnd(kIdxDim, -0.2f, 0.2f, 906);
+        const std::vector<int32_t> h_pos = {0, 1};
+        float *d_kvi = dev(h_kv_in), *d_iq = dev(h_iq), *d_kw = dev(h_kw), *d_kn = dev(h_kn), *d_kb = dev(h_kb);
+        int32_t* d_pos = dev(h_pos);
+        uint8_t *d_kv_r = zeros<uint8_t>((size_t) br * kv_cs), *d_kv_g = zeros<uint8_t>((size_t) br * kv_cs);
+        uint8_t *d_ix_r = zeros<uint8_t>((size_t) br * idx_cs), *d_ix_g = zeros<uint8_t>((size_t) br * idx_cs);
+        float *d_qf_r = zeros<float>((size_t) br * 4 * kIdxDim), *d_qf_g = zeros<float>((size_t) br * 4 * kIdxDim);
+        float *d_qw_r = zeros<float>((size_t) br * 4), *d_qw_g = zeros<float>((size_t) br * 4);
+        SdsaCache cr{d_kv_r, d_ix_r, KvFmt::Int8, kv_cs};
+        SdsaCache cg{d_kv_g, d_ix_g, KvFmt::Int8, kv_cs};
+        kv_store(d_kvi, d_kvi + kSdsaHeadDim, ld_kv, d_pos, br, cr, nullptr);
+        idx_prepare(d_iq, d_kw, ld_kw, d_kn, d_kb, 1e-5f, d_pos, br, 4, 0.1f, cr, d_qf_r, d_qw_r, nullptr);
+        BesideArgs ba_s = ba;
+        ba_s.hq = d_hq_s;
+        const bool s_ran = sdsa_prep_beside(d_kvi, d_kvi + kSdsaHeadDim, ld_kv, d_iq, d_kw, ld_kw, d_kn, d_kb, 1e-5f,
+                                            d_pos, br, 4, 0.1f, cg, d_qf_g, d_qw_g, ba_s, nullptr);
+        if (s_ran) {
+            expect(host(d_kv_g, (size_t) br * kv_cs) == host(d_kv_r, (size_t) br * kv_cs),
+                   "sdsa_prep_beside kv_store is bitwise");
+            expect(host(d_ix_g, (size_t) br * idx_cs) == host(d_ix_r, (size_t) br * idx_cs),
+                   "sdsa_prep_beside idx_prepare cache is bitwise");
+            expect(host(d_qf_g, (size_t) br * 4 * kIdxDim) == host(d_qf_r, (size_t) br * 4 * kIdxDim),
+                   "sdsa_prep_beside qf is bitwise");
+            expect(host(d_qw_g, (size_t) br * 4) == host(d_qw_r, (size_t) br * 4), "sdsa_prep_beside qw is bitwise");
+            if (g_ran) expect(host(d_hq_s, hq_b) == host(d_hq_g, hq_b), "beside hq matches across GDP and SDSA");
+        }
+        for (void* p : {(void*) d_b0, (void*) d_b1, (void*) d_ptr, (void*) d_start, (void*) d_ng, (void*) d_tok,
+                        (void*) d_bx, (void*) d_exq, (void*) d_hq_g, (void*) d_hq_s, (void*) d_Sg, (void*) d_og,
+                        (void*) d_Sr, (void*) d_or, (void*) d_kvi, (void*) d_iq, (void*) d_kw, (void*) d_kn,
+                        (void*) d_kb, (void*) d_pos, (void*) d_kv_r, (void*) d_kv_g, (void*) d_ix_r, (void*) d_ix_g,
+                        (void*) d_qf_r, (void*) d_qf_g, (void*) d_qw_r, (void*) d_qw_g})
+            cudaFree(p);
+    }
 
     {   // the prompt scan: the inner products of gdp_gram and one reduction a row, the same recurrence (the sums associate differently)
         const int LW = ABW + H * s.rec_n();

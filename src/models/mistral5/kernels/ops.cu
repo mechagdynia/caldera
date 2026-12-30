@@ -9,6 +9,7 @@
 #else
 #include <cuda_pipeline.h>
 #endif
+#include "beside.cuh"
 #include "q8_1_put.cuh"
 
 #include <cuda_bf16.h>
@@ -561,6 +562,20 @@ __global__ void __launch_bounds__(kScanWarps * 32) gdp_scan_kernel(const float* 
     bk::pdl_wait();
     scan_rows<N>(conv, ab, ld_ab, state, state_out, rows, heads, out);
 }
+
+#if defined(__HIPCC__)
+template <int N>
+__global__ void __launch_bounds__(kScanWarps * 32) gdp_scan_beside_kernel(
+    const float* __restrict__ conv, const float* __restrict__ ab, int64_t ld_ab, const float* __restrict__ state,
+    float* __restrict__ state_out, int rows, int heads, float* __restrict__ out, int scan_ctas, BesideArgs beside) {
+    bk::pdl_wait();
+    if ((int) blockIdx.x < scan_ctas) {
+        scan_rows<N>(conv, ab, ld_ab, state, state_out, rows, heads, out);
+    } else {
+        beside_mxfp4_up_relu2_q8_1(beside, scan_ctas);
+    }
+}
+#endif
 
 // The kept prefix is the same for every layer. Replay the layers together without writing the window's outputs.
 template <int N>
@@ -1195,6 +1210,45 @@ void gdp_scan(const float* conv, const float* ab, int64_t ld_ab, const float* st
     default: throw std::runtime_error("mistral5 gdp_scan: 1 to 4 Householder steps");
     }
     check("gdp_scan");
+}
+
+bool gdp_scan_beside(const float* conv, const float* ab, int64_t ld_ab, const float* state, float* state_out, int rows,
+                     const GdpShape& s, float* out, const BesideArgs& beside, void* stream) {
+#if defined(__HIPCC__)
+    if (rows <= 0 || s.n < 1 || s.n > 4) return false;
+    const int beside_ctas = beside_grid_ctas(beside.rows, beside.k, beside.n_ff);
+    if (beside_ctas <= 0 || (beside.n_embd % 32) != 0 || !beside.grp_ptr || !beside.grp_start || !beside.n_groups ||
+        !beside.ent_tok || !beside.exq || !beside.hq)
+        return false;
+    const int warps = s.heads * kGdpV;
+    const int scan_ctas = (warps + kScanWarps - 1) / kScanWarps;
+    const dim3 grid((unsigned) (scan_ctas + beside_ctas));
+    const cudaStream_t st = (cudaStream_t) stream;
+    switch (s.n) {
+    case 1:
+        bk::launch_pdl(gdp_scan_beside_kernel<1>, grid, dim3(kScanWarps * 32), 0, st, conv, ab, ld_ab, state, state_out,
+                       rows, s.heads, out, scan_ctas, beside);
+        break;
+    case 2:
+        bk::launch_pdl(gdp_scan_beside_kernel<2>, grid, dim3(kScanWarps * 32), 0, st, conv, ab, ld_ab, state, state_out,
+                       rows, s.heads, out, scan_ctas, beside);
+        break;
+    case 3:
+        bk::launch_pdl(gdp_scan_beside_kernel<3>, grid, dim3(kScanWarps * 32), 0, st, conv, ab, ld_ab, state, state_out,
+                       rows, s.heads, out, scan_ctas, beside);
+        break;
+    default:
+        bk::launch_pdl(gdp_scan_beside_kernel<4>, grid, dim3(kScanWarps * 32), 0, st, conv, ab, ld_ab, state, state_out,
+                       rows, s.heads, out, scan_ctas, beside);
+        break;
+    }
+    check("gdp_scan_beside");
+    return true;
+#else
+    (void) conv; (void) ab; (void) ld_ab; (void) state; (void) state_out;
+    (void) rows; (void) s; (void) out; (void) beside; (void) stream;
+    return false;
+#endif
 }
 
 void gdp_commit(const float* conv, const float* ab, float* state, int layers, int kept, const GdpShape& s, void* stream) {

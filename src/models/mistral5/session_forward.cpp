@@ -6,6 +6,7 @@
 #include "basalt/kernels/bf16_gemv.hpp"
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/kernels/mxfp4_col.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/router.hpp"
@@ -20,6 +21,16 @@
 
 namespace basalt::models::mistral5 {
 namespace bk = basalt::kernels;
+
+namespace {
+bool beside_fusion_enabled() {
+    static const bool on = [] {
+        const char* e = std::getenv("BASALT_BESIDE_FUSION");
+        return e && e[0] == '1';
+    }();
+    return on;
+}
+}  // namespace
 
 // A call's tokens and positions (pos0..) to the card.
 void Session::stage(Work& w, const int32_t* tokens, int rows, int64_t pos0) {
@@ -124,7 +135,8 @@ void Session::bf16(const uint16_t* w, int64_t n_out, int64_t K, const float* x, 
 // The DeltaProduct of the rows' mixer inputs (w.xa) into w.upd. A window leaves the kept state as it is and records its
 // rows; a prompt slice's rows are kept as they go. A batch window's products run over every row, the recurrence over each
 // segment's rows on its session's state and records.
-void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq) {
+void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq, const BesideArgs* beside,
+                  bool* beside_ran) {
     const GdpShape& s = g_.gdp;
     const int E = g_.n_embd;
     const int64_t cc = s.conv_cols(), abw = (int64_t) s.heads * (1 + s.n), P = b.gdp.in.rows;
@@ -159,7 +171,10 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
             float* conv = rec_conv_ + (size_t) b.state * kRows * cc;
             // the records keep the inputs and the prepared rows
             gdp_conv_prep(w.proj, P, b.gdp.conv, cst, rows, s, conv, in, ab, abw, b.gdp.a_log, b.gdp.dt_bias, stream_);
-            gdp_scan(conv, ab, abw, st, gs_win_ + (size_t) b.state * sf, rows, s, w.go, stream_);
+            const bool fused = beside && gdp_scan_beside(conv, ab, abw, st, gs_win_ + (size_t) b.state * sf, rows, s,
+                                                         w.go, *beside, stream_);
+            if (beside_ran) *beside_ran = fused;
+            if (!fused) gdp_scan(conv, ab, abw, st, gs_win_ + (size_t) b.state * sf, rows, s, w.go, stream_);
         }
     } else {
         gdp_conv_prompt(w.proj, P, b.gdp.conv, cst, rows, s, w.conv, ab, lab, b.gdp.a_log, b.gdp.dt_bias, stream_);
@@ -178,7 +193,7 @@ const SdsaCache& Session::seg_cache(const Seg& sg, int state) const {
 // weights into w.qf and w.qw unless `keys_only`. In a batch window (`state` the layer's cache index) each segment's rows go
 // to its session's cache; the products run over every row.
 void Session::sdsa_keys(Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows, const int32_t* pos,
-                        bool keys_only, bool xq, int state) {
+                        bool keys_only, bool xq, int state, const BesideArgs* beside, bool* beside_ran) {
     const int E = g_.n_embd;
     const int64_t qd = (int64_t) g_.n_head * g_.head_dim, ld = s.qkv.rows, kwr = s.idx_kw.rows;
     const int H = keys_only ? 0 : g_.idx_heads;
@@ -195,16 +210,23 @@ void Session::sdsa_keys(Work& w, const SdsaWeights& s, const SdsaCache& c, const
                     g_.idx_eps, pos + r0, n, H, head_scale, sc, w.qf + (size_t) r0 * g_.idx_heads * g_.idx_dim,
                     w.qw + (size_t) r0 * g_.idx_heads, stream_);
     };
-    if (segs_.empty() || state == -1) keys_of_rows(c, 0, rows);
-    else
+    if (segs_.empty() || state == -1) {
+        const bool fused = beside && !keys_only &&
+                           sdsa_prep_beside(w.proj + qd, w.proj + qd + g_.head_dim, ld, w.iq, w.kw, kwr, s.k_norm,
+                                            s.k_norm_b, g_.idx_eps, pos, rows, H, head_scale, c, w.qf, w.qw, *beside,
+                                            stream_);
+        if (beside_ran) *beside_ran = fused;
+        if (!fused) keys_of_rows(c, 0, rows);
+    } else {
         for (const Seg& sg : segs_) keys_of_rows(seg_cache(sg, state), sg.row0, sg.rows);
+    }
 }
 
 // The sparse attention of the rows' inputs `x` (positions `pos`, keys below `keys`) into `out`. In a batch window each
 // segment's rows read its session's cache (layer `state`) up to its own keys' bound.
 void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows, const int32_t* pos,
-                   int64_t keys, float* out, bool xq, int state) {
-    sdsa_keys(w, s, c, x, rows, pos, false, xq, state);
+                   int64_t keys, float* out, bool xq, int state, const BesideArgs* beside, bool* beside_ran) {
+    sdsa_keys(w, s, c, x, rows, pos, false, xq, state, beside, beside_ran);
     const int64_t qd = (int64_t) g_.n_head * g_.head_dim, ld = s.qkv.rows;
     const int H = g_.idx_heads;
     const float scale = 1.0f / std::sqrt((float) g_.head_dim);
@@ -407,6 +429,11 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
             continue;
         }
         const unsigned long long* eff_tab = nullptr;
+        const bool use_beside = fork && b.moe.layer >= 0 && segs_.empty() && rows >= 1 && rows <= 4 &&
+                                beside_fusion_enabled() && m_.experts()->down_by_cols() &&
+                                bk::mxfp4_down_col_fits(g_.n_latent, g_.n_ff_exp);
+        BesideArgs beside_args{};
+        bool beside_ran = false;
         const int32_t* routed_ids = nullptr;
         if (b.moe.layer >= 0) {
             step({b.moe.read, b.moe.norm, w.xr, nullptr}, {b.attn.read, b.attn_norm, w.xa, xq}, 2);
@@ -418,24 +445,35 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
                 // still covers everything before it
                 eff_tab = m_.experts()->active_tab(b.moe.layer, stream_, side_);
                 routed_ids = moe_route(w, b.moe, w.xr, rows, true, eff_tab);
-                cudaEventRecord(fork_ev_, stream_);
-                cudaStreamWaitEvent(side_, fork_ev_, 0);
-                std::swap(stream_, side_);
-                {
-                    const bk::PdlScope pdl(true, true);
-                    decode_own(w, b.moe, rows, routed_ids, eff_tab);
+                if (use_beside) {
+                    bk::native_quantize_q8_1(w.lat, w.exq, g_.n_latent, rows, stream_);
+                    bk::moe_plan(routed_ids, rows, g_.n_used, g_.n_expert, eff_tab, w.ex_ptr,
+                                 w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, stream_);
+                    beside_args = BesideArgs{w.ex_ptr, w.ex_start, w.ex_ng, w.ex_tok, w.exq, w.ex_scr, rows,
+                                             g_.n_used, g_.n_latent, g_.n_ff_exp, g_.clamp};
+                } else {
+                    cudaEventRecord(fork_ev_, stream_);
+                    cudaStreamWaitEvent(side_, fork_ev_, 0);
+                    std::swap(stream_, side_);
+                    {
+                        const bk::PdlScope pdl(true, true);
+                        decode_own(w, b.moe, rows, routed_ids, eff_tab);
+                    }
+                    m_.experts()->release_prefetch_bank(b.moe.layer, stream_);
+                    std::swap(stream_, side_);
+                    cudaEventRecord(join_ev_, side_);
                 }
-                m_.experts()->release_prefetch_bank(b.moe.layer, stream_);
-                std::swap(stream_, side_);
-                cudaEventRecord(join_ev_, side_);
             } else {
                 moe(w, b.moe, w.xr, rows, true, w.routed);   // release the expert rows for the mixer
             }
         } else {
             step({b.attn.read, b.attn_norm, w.xa, xq}, {}, 1);
         }
-        if (b.b.kind == Kind::Gdp) gdp(w, b, rows, window, xq != nullptr);
-        else sdsa(w, b.sdsa, caches_[(size_t) b.state], w.xa, rows, pos, keys, w.upd, xq != nullptr, b.state);
+        if (b.b.kind == Kind::Gdp)
+            gdp(w, b, rows, window, xq != nullptr, use_beside ? &beside_args : nullptr, &beside_ran);
+        else
+            sdsa(w, b.sdsa, caches_[(size_t) b.state], w.xa, rows, pos, keys, w.upd, xq != nullptr, b.state,
+                 use_beside ? &beside_args : nullptr, &beside_ran);
         pend = {w.upd, nullptr, b.attn.write, b.attn.retain};
         if (b.moe.layer < 0) {
             capture_taps(bi);
@@ -444,7 +482,20 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
         step({b.ffn.read, b.ffn_norm, w.xf, xq}, {}, 1);
         shared_expert(w, b.moe, w.xf, rows, w.upd, xq != nullptr);
         if (fork) {
-            cudaStreamWaitEvent(stream_, join_ev_, 0);
+            if (use_beside) {
+                if (beside_ran) {
+                    bk::NativeExpertLayout L = bk::native_expert_layout(39, 39, g_.n_latent, g_.n_ff_exp);
+                    bk::native_expert_gateless(L, g_.clamp);
+                    const int pairs = rows * g_.n_used;
+                    bk::mxfp4_down_col(w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_scr, L.down_off,
+                                       std::min(pairs, g_.n_expert), w.ex_rows, stream_);
+                } else {
+                    decode_own(w, b.moe, rows, routed_ids, eff_tab);
+                }
+                m_.experts()->release_prefetch_bank(b.moe.layer, stream_);
+            } else {
+                cudaStreamWaitEvent(stream_, join_ev_, 0);
+            }
             if (pred_.enabled && segs_.empty() && rows <= kRows && m_.experts()->prefetch_enabled()) {
                 const BlockWeights* next_moe = nullptr;
                 for (size_t nj = bi + 1; nj < blocks.size(); ++nj) {
