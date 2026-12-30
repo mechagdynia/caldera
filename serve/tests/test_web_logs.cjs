@@ -43,6 +43,8 @@ function makeEl(tag = "div") {
       return null;
     },
     querySelectorAll() { return []; },
+    getBoundingClientRect: () => ({ width: 200, height: 100 }),
+    getContext: () => ({ setTransform() {}, clearRect() {}, fillRect() {}, beginPath() {}, closePath() {}, moveTo() {}, lineTo() {}, fill() {}, stroke() {}, fillText() {}, measureText: () => ({ width: 10 }) }),
     addEventListener() {}, setAttribute() {}, removeAttribute() {}, hasAttribute: () => false,
   };
 }
@@ -60,7 +62,7 @@ const ctx = {
 // app.js, lock.js and topbar.js (which it needs: the stream, the best-read rule, the bar) run as one script. app.js is a view
 // (its code sits between the registration line and the final return); the test runs that code at the top level to reach its functions.
 const unwrap = src => src.replace(/^\(globalThis\.BTViews[^\n]*\n/m, "").replace(/\nreturn \{[^\n]*\n\}\)\(\);\s*$/, "\n");
-const page = () => ["topbar.js", "lock.js", "app.js"].map(f => { const src = fs.readFileSync(path.join(__dirname, "../web/" + f), "utf8"); return f === "app.js" ? unwrap(src) : src; }).join("\n");
+const page = () => ["topbar.js", "lock.js", "console-kit.js", "console-panes.js", "app.js"].map(f => { const src = fs.readFileSync(path.join(__dirname, "../web/" + f), "utf8"); return f === "app.js" ? unwrap(src) : src; }).join("\n");
 // app.js resolves UI strings through BTI18N; give the vm the English dictionary.
 {
   const enCtx = { window: {} };
@@ -116,7 +118,8 @@ assert.equal(restrictedCtx.restrictedTab, "logs");
     drawTotals({ requests: 1, prompt: 2, output: 3, reused: 0, prompt_ms: 0, decode_ms: 0, since: 1 });
     globalThis.hostileTotals = $("#totals").innerHTML;
     globalThis.hostileSession = sessionList({ requests: 1, prompt: 2, output: 3, reused: 0, written: 3, prompt_ms: 1, decode_ms: 1, since: 1 });
-    globalThis.hostileQueue = queuePane({ queued: 0, queue: [] });
+    drawReq({ queued: 0, queue: [] }, [], 1);
+    globalThis.hostileQueue = $("#p-req").innerHTML;
     $("#tabs").children.push(makeEl());
     $("#tabs").lastElementChild = $("#tabs").children[0];
     drawTabs({ queued: 1 }, [], [], 1, []);
@@ -125,6 +128,30 @@ assert.equal(restrictedCtx.restrictedTab, "logs");
     assert.ok(out && !out.includes("<img"), `${name}: dictionary markup reached html unescaped: ${out}`);
     assert.ok(out.includes("&lt;img src=x onerror="), `${name}: dictionary text missing from html`);
   }
+}
+
+// Graceful degradation with a single-model / current-backend state payload (no live.models, no loaded_requests,
+// minimal model entry without .status, and empty models array).
+{
+  const singleCtx = { ...ctx };
+  vm.runInNewContext(page() + `
+    M = {
+      live: { state: "idle", slots: { total: 1, active: 0 }, queued: 0 },
+      engine: { model: "Mistral-5-Nano", max_context: 32768 },
+      models: [{ id: "Mistral-5-Nano" }],
+      requests: [],
+      slots: [],
+      history: {},
+      hardware: { gpus: [] },
+      hardware_static: { gpus: [] },
+      totals: { requests: 0, prompt: 0, output: 0, reused: 0, prompt_ms: 0, decode_ms: 0, since: 1 },
+    };
+    active = true;
+    draw();
+    BTBar.update(M);
+    BTBar.update({ live: { state: "idle", slots: {} }, engine: { model: "Mistral-5-Nano" }, models: [] });
+    globalThis.singleModelOk = true;`, singleCtx);
+  assert.equal(singleCtx.singleModelOk, true);
 }
 
 console.log("Log SSE parser and web log handler: passed");

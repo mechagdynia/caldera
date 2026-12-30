@@ -173,6 +173,8 @@ assert.equal(lp.msgs[1].error, "boom");
 assert.equal(chatSearchText({ results: [{ path: "a.md", heading: "H", snippet: "s" }] }), "a.md#H\ns");
 assert.match(chatSearchText({ results: [] }), /No matching/);
 assert.match(chatLiveState("Live server state", { entry: { kv: "fp8" } }), /Live server state\n\nConfig entry of the loaded model:\n\{\n  "kv": "fp8"/);
+assert.match(chatLiveState("Live server state", { config: { kv: "fp8" }, config_path: "basalt.json", command_line: ["--kv", "fp8"] }), /Live server state\n\nConfig file basalt\.json, as written:\n\{"kv":"fp8"\}\n\nCommand line: --kv fp8/);
+assert.match(chatLiveState("Live server state", { command_line: ["--kv", "int8"] }), /Live server state\n\nStarted without a config file\.\n\nCommand line: --kv int8/);
 assert.match(chatLiveState("S", { error: "no model is loaded" }), /not available \(no model is loaded\)/);
 
 const BAD = /undefined|null|NaN|Infinity|\[object/;
@@ -283,6 +285,7 @@ assert.ok(!BAD.test(chatSnapshot({ model: undefined, gpus: [{ name: undefined, u
             "[data-ctx]": makeNode("button"),
             ".cx": makeNode("span"),
             ".mdl": makeNode("span"),
+            ".pk": makeNode("div"),
             ".cu": makeNode("span"),
             ".buddy": makeNode("div"),
           };
