@@ -209,7 +209,7 @@ def relay_auto_flags(line: str) -> bool:
 # First words of the stdout lines the server reads (or knowingly ignores); any other line is the engine talking to
 # its log, such as a device-side trap message.
 PROTOCOL_LINES = (AUTO_FLAGS, "INFO ", "CONV ", "READY", "T ", "P ", "PP ", "PL ", "PT ", "RESUME ", "REUSED ", "DONE", "ERR",
-                  "PROMPT ", "PMATCH ", "BADM ", "BWAIT ", "BT ", "BP ", "BDONE ", "YIELDED ", "VRAM ", "TRACE ", "ENC ", "VIDEO ") + CONSOLE_LINES
+                  "PROMPT ", "PMATCH ", "BADM ", "BWAIT ", "BT ", "BP ", "BDONE ", "YIELDED ", "VRAM ", "CACHE_CLEAR ", "TRACE ", "ENC ", "VIDEO ") + CONSOLE_LINES
 
 
 def log_unparsed(line: str, log) -> None:
@@ -876,6 +876,43 @@ class ProcessEngine:
         """Resize the expert cache to leave `reserve_mib` free (None: the starting reserve); returns the engine's
         figures. Caller holds the service FIFO. ValueError carries the engine's refusal."""
         return self._vram_command("VRAM" + ("" if reserve_mib is None else f" {int(reserve_mib)}"), timeout)
+
+    def clear_cache(self, tier: str = "all", timeout: float = 60.0) -> dict:
+        """CACHE_CLEAR: drop parked RAM and/or disk conversation-cache entries. Caller holds the service FIFO."""
+        if tier not in ("all", "ram", "disk"):
+            raise ValueError("tier: expected 'all', 'ram', or 'disk'")
+        if not self.alive():
+            raise EngineDied("the engine is not running")
+        try:
+            self._send(f"CACHE_CLEAR {tier}")
+        except EngineDied:
+            self._retire("the CACHE_CLEAR command failed")
+            raise
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                line = self.lines.get(timeout=max(0.1, deadline - time.monotonic()))
+            except queue.Empty:
+                self._retire("the CACHE_CLEAR command timed out")
+                raise EngineDied("the engine did not answer the CACHE_CLEAR command") from None
+            if line is None:
+                raise EngineDied("the engine ended")
+            line = line.strip()
+            if line.startswith("ERR"):
+                raise ValueError(line[4:].strip() or "the engine refused the CACHE_CLEAR command")
+            if line.startswith("CACHE_CLEAR "):
+                vals = {}
+                for kv in line.split()[1:]:
+                    k, _, v = kv.partition("=")
+                    if v.lstrip("-").isdigit():
+                        vals[k] = int(v)
+                return {
+                    "ram": {"entries": vals.get("ram_entries", 0), "bytes": vals.get("ram_bytes", 0)},
+                    "disk": {"files": vals.get("disk_files", 0), "bytes": vals.get("disk_bytes", 0)},
+                }
+            if time.monotonic() > deadline:
+                self._retire("the CACHE_CLEAR command timed out")
+                raise EngineDied("the engine did not answer the CACHE_CLEAR command")
 
     def can_sleep(self) -> bool:
         return suspend.available()

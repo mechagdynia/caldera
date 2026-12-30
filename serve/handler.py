@@ -58,6 +58,7 @@ HOSTED_TOOLS_NOTED_MAX = 64                 # cap tracked unknown hosted-tool na
 POST_ONLY_PATHS = frozenset({
     "/v1/chat/completions", "/v1/completions", "/v1/messages", "/v1/messages/count_tokens", "/v1/responses",
     "/v1/audio/speech", "/v1/audio/transcriptions", "/v1/embeddings", "/v1/images/generations",
+    "/v1/cache/clear",
     "/tokenize", "/detokenize", "/api/v1/generate", "/api/extra/generate/stream", "/api/extra/tokencount",
 })
 # The tokenizer, template and raw-text routes outside /v1: a request to one may name no model
@@ -96,6 +97,7 @@ OWN_PAGE_ROUTES = {
     "/api/totals-reset": "totals can be reset",
     "/v1/vram": "the VRAM reserve can be changed",
     "/v1/trace": "a trace dump can be written",
+    "/v1/cache/clear": "the conversation cache can be cleared",
 }
 _CORS_HEADER_RE = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z, ]+")
 # What this server offers beyond the OpenAI, Anthropic and llama.cpp APIs, listed under /props "basalt"
@@ -1008,6 +1010,36 @@ def make_handler(target: Service | Router):
                         self._json(503, {"error": {"type": "server_error", "message": str(e)}})
                     except ValueError as e:
                         self._json(409, {"error": {"type": "server_error", "message": str(e)}})
+                    return
+                if path == "/v1/cache/clear":
+                    unknown = sorted(k for k in req if k not in ("tier", "model"))
+                    if unknown:
+                        raise ValueError(f"unknown field(s): {', '.join(unknown)}")
+                    tier = req.get("tier", "all")
+                    if not isinstance(tier, str) or tier not in ("all", "ram", "disk"):
+                        raise ValueError("tier: expected 'all', 'ram', or 'disk'")
+                    model_name = req.get("model")
+                    if model_name is not None:
+                        if not isinstance(model_name, str) or not model_name.strip():
+                            raise ValueError("model: a non-empty string")
+                        router.await_model(model_name)
+                    target = router.shown() if model_name is None else router.service_for(model_name)
+                    if target is None:
+                        self._json(404, {"error": {"message": "model not found"}})
+                        return
+                    try:
+                        result = router.clear_cache(target, tier=tier)
+                    except EngineDied as e:
+                        self._json(503, {"error": {"type": "server_error", "message": str(e)}})
+                        return
+                    if isinstance(result, dict):
+                        self._json(200, result)
+                        return
+                    code = 409 if result == "busy" else 501 if result == "unsupported" else 503
+                    body = {"status": str(result)}
+                    if getattr(result, "reason", None):
+                        body["reason"] = result.reason
+                    self._json(code, body)
                     return
                 requested = req.get("model")
                 # llama.cpp's tokenizer and template routes name no model: the shown one's tokenizer, as /props describes it

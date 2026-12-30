@@ -251,6 +251,46 @@ Flow Runtime::dispatch() {
         stats_tick(true);   // the cards' expert slots moved
         return Flow::next;
     }
+    if (line == "CACHE_CLEAR" || line.rfind("CACHE_CLEAR ", 0) == 0) {
+        std::string tier = line.size() > 12 ? line.substr(12) : "all";
+        while (!tier.empty() && (tier.front() == ' ' || tier.front() == '\t')) tier.erase(tier.begin());
+        while (!tier.empty() && (tier.back() == ' ' || tier.back() == '\t')) tier.pop_back();
+        if (tier.empty()) tier = "all";
+        if (tier != "all" && tier != "ram" && tier != "disk") {
+            std::printf("ERR CACHE_CLEAR: expected all, ram, or disk\n");
+            std::fflush(stdout);
+            return Flow::next;
+        }
+        if (batch_on()) {
+            std::printf("ERR CACHE_CLEAR: not while batch slots are decoding\n");
+            std::fflush(stdout);
+            return Flow::next;
+        }
+        const BusyScope busy_scope("cache clear");
+        size_t ram_entries = 0, disk_files = 0;
+        uint64_t ram_bytes = 0, disk_bytes = 0;
+        if (tier == "all" || tier == "ram") {
+            ckd_finish();
+            shed_park_pool();
+            if (conversations) {
+                ram_entries = conversations->size();
+                ram_bytes = conversations->clear();
+                (void) conversations->take_spilled();   // explicit clear: discard rather than spilling to disk
+            }
+            (void) basalt::core::CheckpointBytes::allocator_type::release_pooled();
+            basalt::platform::release_free_heap();
+        }
+        if ((tier == "all" || tier == "disk") && disk.enabled()) {
+            const auto cleared = disk.clear();
+            disk_files = cleared.files;
+            disk_bytes = cleared.bytes;
+        }
+        report_conversations();
+        std::printf("CACHE_CLEAR ram_entries=%zu ram_bytes=%llu disk_files=%zu disk_bytes=%llu\n",
+                    ram_entries, (unsigned long long) ram_bytes, disk_files, (unsigned long long) disk_bytes);
+        std::fflush(stdout);
+        return Flow::next;
+    }
     if (line == "TRACE") {   // a flight-recorder dump on request, at any time (the reader thread set the state)
         // only an idle engine waits here: a wait while slots decode would make every active slot's gap as long
         // as the dump write, and its rounds run on this thread; gaps_flush after a later window answers instead.

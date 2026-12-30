@@ -480,6 +480,41 @@ class Router:
         """POST /v1/trace: the shown model's flight recorder dump."""
         return self.shown().trace()
 
+    def clear_cache(self, svc=None, tier: str = "all"):
+        """POST /v1/cache/clear: clear RAM and/or disk conversation cache on `svc` (default: shown model)."""
+        target = self.shown() if svc is None else svc
+        with self.cv:
+            if self.stopping or self.swap or self._unloading or self.running or self.queue:
+                return Outcome("busy", "another model is swapping, unloading or serving a request")
+            if self.external_sleep is target:
+                return Outcome("asleep", "model is asleep; POST /wake first")
+            if (self.multi or self.pools) and self.current is not target:
+                return Outcome("not loaded", "model is not loaded")
+            self._unloading = target
+        try:
+            replicas = self.replicas_for(target)
+            if len(replicas) == 1:
+                return replicas[0].clear_cache(tier=tier)
+            ram_entries = ram_bytes = disk_files = disk_bytes = 0
+            for replica in replicas:
+                res = replica.clear_cache(tier=tier)
+                if not isinstance(res, dict):
+                    return res
+                ram_entries += res["ram"]["entries"]
+                ram_bytes += res["ram"]["bytes"]
+                disk_files += res["disk"]["files"]
+                disk_bytes += res["disk"]["bytes"]
+            return {
+                "status": "cleared",
+                "tier": tier,
+                "ram": {"entries": ram_entries, "bytes": ram_bytes},
+                "disk": {"files": disk_files, "bytes": disk_bytes},
+            }
+        finally:
+            with self.cv:
+                self._unloading = None
+                self.cv.notify_all()
+
     def start_telemetry(self) -> None:
         """One hardware sampler over the cards of every model; the speeds are the shown model's."""
         current = getattr(self.shared, "telemetry", None)

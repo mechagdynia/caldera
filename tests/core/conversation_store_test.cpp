@@ -1998,6 +1998,36 @@ int main() {
         qb.push_back(-9);
         CHECK(st2.best(qb.data(), qb.size(), {}, true).tokens == 0);
         remove_dir(dir7);
+
+        // Explicit clear(): idempotent on unopened/empty store, drops all entries and unreferenced shared part files.
+        {
+            ConversationStore closed_store;
+            const auto c0 = closed_store.clear();
+            CHECK(c0.files == 0 && c0.bytes == 0);
+
+            const std::string dir9 = dir + "-clear";
+            ConversationStore st9;
+            st9.set_row_cells(4);
+            CHECK(st9.open(dir9, id, 1ull << 30, err));
+            const auto empty_clear = st9.clear();
+            CHECK(empty_clear.files == 0 && empty_clear.bytes == 0);
+
+            CHECK(st9.put(SavedConversation(ra), 1ull << 30));
+            CHECK(st9.put(SavedConversation(rb), 1ull << 30));
+            st9.flush();
+            const auto before_stats = st9.stats();
+            CHECK(before_stats.files == 2 && before_stats.bytes > 0 && state_files(dir9) == 3);
+
+            const auto cleared = st9.clear();
+            CHECK(cleared.files == 2 && cleared.bytes == before_stats.bytes);
+            CHECK(st9.stats().files == 0 && st9.stats().bytes == 0 && state_files(dir9) == 0);
+            CHECK(st9.best(qa.data(), qa.size(), {}, true).tokens == 0);
+            CHECK(st9.best(qb.data(), qb.size(), {}, true).tokens == 0);
+
+            const auto again = st9.clear();
+            CHECK(again.files == 0 && again.bytes == 0);
+            remove_dir(dir9);
+        }
     }
     std::vector<basalt::platform::DirFile> left;
     if (basalt::platform::list_files(dir, left))

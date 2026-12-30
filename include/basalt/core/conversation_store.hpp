@@ -151,6 +151,13 @@ public:
     /// meanwhile.
     void flush(const std::function<void()>& waiting = {});
 
+    struct ClearResult {
+        size_t files = 0;
+        uint64_t bytes = 0;
+    };
+    /// Drops all stored conversations of this identity and unreferenced shared part files. Idempotent when disabled or empty.
+    ClearResult clear();
+
     Stats stats() const;
     uint64_t queued_bytes() const;
     /// Whether an image of `bytes` would be written: it is within the budget and within `queue_cap`, and the volume

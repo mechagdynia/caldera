@@ -688,6 +688,45 @@ class Service:
             raise ValueError("this engine cannot dump a trace")
         return self.engine.trace()
 
+    def clear_cache(self, tier: str = "all") -> dict | str:
+        """POST /v1/cache/clear: drop parked RAM and/or disk conversation-cache entries between requests."""
+        if tier not in ("all", "ram", "disk"):
+            raise ValueError("tier: expected 'all', 'ram', or 'disk'")
+        if not hasattr(self.engine, "clear_cache"):
+            return Outcome("unsupported", "this engine cannot clear its conversation cache")
+        if self.stopping.is_set():
+            return Outcome("busy", "the server is shutting down")
+        if not self.fifo.acquire(blocking=False):
+            return Outcome("busy", "the engine is in use")
+        ctl = getattr(self.engine, "ctl", None) if getattr(self.engine, "batch", 0) else None
+        if ctl is not None and not ctl.acquire(blocking=False):
+            self.fifo.release()
+            return Outcome("busy", "the engine's batch control lines are in use")
+        try:
+            if not self.engine.alive():
+                return Outcome("not loaded", "model is not loaded")
+            if getattr(self.engine, "asleep", False) is True:
+                return Outcome("asleep", "model is asleep; POST /wake first")
+            with self.status_lock:
+                if self.live_reqs or self.status.get("busy") or self.status.get("queued"):
+                    return Outcome("busy", "a request is running or queued")
+            try:
+                res = self.engine.clear_cache(tier=tier)
+            except ValueError as e:
+                if "decoding" in str(e).lower():
+                    return Outcome("busy", str(e))
+                raise
+            return {
+                "status": "cleared",
+                "tier": tier,
+                "ram": res.get("ram", {"entries": 0, "bytes": 0}),
+                "disk": res.get("disk", {"files": 0, "bytes": 0}),
+            }
+        finally:
+            if ctl is not None:
+                ctl.release()
+            self.fifo.release()
+
     def _say_died(self, e: Exception) -> None:
         """Print the server-window line for an engine that ended mid-request."""
         note = self.engine.death_note() if hasattr(self.engine, "death_note") else ""

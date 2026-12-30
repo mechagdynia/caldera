@@ -2123,6 +2123,32 @@ void ConversationStore::flush(const std::function<void()>& waiting) {
     }
 }
 
+ConversationStore::ClearResult ConversationStore::clear() {
+    ClearResult out;
+    if (!open_) return out;
+    flush();
+    std::unique_lock<std::timed_mutex> wl(write_mu_);
+    std::unique_lock<std::shared_mutex> publication(publish_mu_);
+    std::lock_guard<std::mutex> lk(mu_);
+    uint64_t bytes_before = 0;
+    for (const auto& e : entries_)
+        if (e->mine) bytes_before += e->bytes;
+    for (const auto& [n, p] : parts_) bytes_before += p.bytes;
+    for (size_t i = entries_.size(); i-- > 0;) {
+        if (!entries_[i]->mine) continue;
+        drop_locked(i);
+        ++out.files;
+    }
+    gc_locked(true);
+    unlink_unread_locked();
+    uint64_t bytes_after = 0;
+    for (const auto& e : entries_)
+        if (e->mine) bytes_after += e->bytes;
+    for (const auto& [n, p] : parts_) bytes_after += p.bytes;
+    out.bytes = bytes_before > bytes_after ? bytes_before - bytes_after : 0;
+    return out;
+}
+
 ConversationStore::Stats ConversationStore::stats() const {
     std::lock_guard<std::mutex> lk(mu_);
     Stats s = stats_;
