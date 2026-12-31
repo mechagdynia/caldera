@@ -5,9 +5,7 @@ import json
 
 from serve import frontend
 from serve.models import Dialect
-from serve.util.text import IM_END
-
-IM_START = "<|im_start|>"
+from serve.util.text import IM_END, IM_START
 
 
 class NemotronHTemplate:

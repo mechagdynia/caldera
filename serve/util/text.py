@@ -4,6 +4,7 @@ from __future__ import annotations
 import codecs
 
 
+IM_START = "<|im_start|>"
 IM_END = "<|im_end|>"
 
 

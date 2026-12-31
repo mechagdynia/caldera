@@ -1312,9 +1312,9 @@ class Service:
         """Render the template. With `effort_end`, a non-default effort is rendered as the default up to the answer
         (same prefix, cache kept) and follows as a short system turn right before it."""
         kwargs = self.template_args(kwargs)
-        if is_assistant_continuation(messages):
-            return self.template.render(messages, tools=tools, add_generation_prompt=False,
-                                        continue_final_message=True, **kwargs)
+        if kwargs.get("add_generation_prompt", True) and is_assistant_continuation(messages):
+            rargs = {**kwargs, "add_generation_prompt": False, "continue_final_message": True}
+            return self.template.render(messages, tools=tools, **rargs)
         effort = kwargs.get("reasoning_effort")
         off = kwargs.get("enable_thinking") is False
         if not self.effort_end or not self.dialect.effort_turn or (not off and effort in (None, "", "xhigh", "high")):
@@ -1337,7 +1337,7 @@ class Service:
         segmented = getattr(self.template, "render_spans", None)
         if segmented is not None:
             targs = self.template_args(kwargs)
-            if is_assistant_continuation(messages):
+            if targs.get("add_generation_prompt", True) and is_assistant_continuation(messages):
                 targs = {**targs, "add_generation_prompt": False, "continue_final_message": True}
             return segmented(messages, tools=tools, **targs)
         marked, marked_tools, changed = mark_think_literals(messages, tools, self.literals)

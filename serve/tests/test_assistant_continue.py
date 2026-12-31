@@ -202,6 +202,30 @@ class AssistantContinueHttpTests(unittest.TestCase):
         text_blocks = [b["text"] for b in body["content"] if b.get("type") == "text"]
         self.assertEqual(text_blocks, ["42."])
 
+    def test_add_generation_prompt_gating(self):
+        tok = ByteTokenizer()
+        eng = MockEngine(tok, "ok", max_context=4096)
+        msgs = [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": "prefix "},
+        ]
+        # Default Jinja template (render_prompt)
+        svc = Service(eng, tok, ChatTemplate.from_file(TEMPLATE), model_name="M")
+        # Passing add_generation_prompt=True explicitly must not raise TypeError and must continue
+        out_true = svc.render_prompt(msgs, None, {"add_generation_prompt": True})
+        self.assertTrue(out_true.endswith("prefix "))
+        self.assertNotIn("<|im_end|>", out_true.split("prefix ")[-1])
+        # Passing add_generation_prompt=False must keep the trailing assistant turn closed
+        out_false = svc.render_prompt(msgs, None, {"add_generation_prompt": False})
+        self.assertTrue(out_false.endswith("<|im_end|>\n"))
+
+        # Segmented template (render_text / render_spans, e.g. Qwen4Template)
+        qsvc = Service(eng, tok, Qwen4Template(), model_name="Q")
+        q_true, _, _ = qsvc.render_text(msgs, None, {"add_generation_prompt": True})
+        self.assertTrue(q_true.endswith("prefix "))
+        q_false, _, _ = qsvc.render_text(msgs, None, {"add_generation_prompt": False})
+        self.assertTrue(q_false.endswith("<|im_end|>\n"))
+
 
 if __name__ == "__main__":
     unittest.main()
