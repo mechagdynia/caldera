@@ -176,11 +176,11 @@ __global__ void mx_cs_xnorm_kernel(const CsQ81* __restrict__ xq, int nb32, int r
 
 // Unpack 4 signed-4bit nibbles (stored as +8 in low 16 bits of w) to 4 signed int8 bytes for DP4A.
 __device__ __forceinline__ int32_t unpack_hi4_4(uint32_t nib4) {
-    const int8_t b0 = (int8_t) ((int) ((nib4 >> 0) & 15u) - 8);
-    const int8_t b1 = (int8_t) ((int) ((nib4 >> 4) & 15u) - 8);
-    const int8_t b2 = (int8_t) ((int) ((nib4 >> 8) & 15u) - 8);
-    const int8_t b3 = (int8_t) ((int) ((nib4 >> 12) & 15u) - 8);
-    return (b0 & 0xff) | ((b1 & 0xff) << 8) | ((b2 & 0xff) << 16) | ((b3 & 0xff) << 24);
+    const uint32_t b0 = (uint32_t) (uint8_t) (int8_t) ((int) ((nib4 >> 0) & 15u) - 8);
+    const uint32_t b1 = (uint32_t) (uint8_t) (int8_t) ((int) ((nib4 >> 4) & 15u) - 8);
+    const uint32_t b2 = (uint32_t) (uint8_t) (int8_t) ((int) ((nib4 >> 8) & 15u) - 8);
+    const uint32_t b3 = (uint32_t) (uint8_t) (int8_t) ((int) ((nib4 >> 12) & 15u) - 8);
+    return (int32_t) (b0 | (b1 << 8) | (b2 << 16) | (b3 << 24));
 }
 
 // Stage 1: 1 block per 16-row tile, 256 threads (16 threads per row). Streams ONLY hi4 + d32 across all T tokens.
@@ -223,8 +223,10 @@ __global__ void __launch_bounds__(256) mx_cs_stage1_kernel(
         }
     }
 
-    // Reduce each row's 16 partial sums across lane16 = 0..15.
+    // Reduce each row's 16 partial sums across lane16 = 0..15, then block-reduce tile_hi and seed_best
+    // in shared memory so only one scalar-uniform atomicMax fires per (tile, t).
     __shared__ float s_hi[kCsMaxRows][kCsTileRows];
+    __shared__ unsigned long long s_seed[kCsMaxRows][kCsTileRows];
     for (int t = 0; t < rows; ++t) {
         float v = approx[t];
 #pragma unroll
@@ -236,19 +238,27 @@ __global__ void __launch_bounds__(256) mx_cs_stage1_kernel(
                 const float* xn = x_norm_sb + (size_t) t * kCsRhoGroups;
 #pragma unroll
                 for (int g = 0; g < kCsRhoGroups; ++g) rad = fmaf(__half2float(__ushort_as_half(rho_r[g])), xn[g], rad);
-                s_hi[t][r_in_tile] = v + kCsBoundSafety * rad;
-                atomicMax(&seed_best[t], dev_pack_val_row(v, (uint32_t) row));
+                const float eps = 1e-4f * fabsf(v) + 1e-5f;
+                s_hi[t][r_in_tile] = v + kCsBoundSafety * rad + eps;
+                s_seed[t][r_in_tile] = dev_pack_val_row(v, (uint32_t) row);
             } else {
                 s_hi[t][r_in_tile] = -3.4e38f;
+                s_seed[t][r_in_tile] = 0ull;
             }
         }
     }
     __syncthreads();
     if (tid < rows) {
         float mx = s_hi[tid][0];
+        unsigned long long sb_best = s_seed[tid][0];
 #pragma unroll
-        for (int r = 1; r < kCsTileRows; ++r) mx = fmaxf(mx, s_hi[tid][r]);
+        for (int r = 1; r < kCsTileRows; ++r) {
+            mx = fmaxf(mx, s_hi[tid][r]);
+            const unsigned long long cand = s_seed[tid][r];
+            if (cand > sb_best) sb_best = cand;
+        }
         tile_hi[(size_t) tid * n_tiles + tile] = mx;
+        if (sb_best != 0ull) atomicMax(&seed_best[tid], sb_best);
     }
 }
 
@@ -286,15 +296,29 @@ __global__ void __launch_bounds__(256) mx_cs_stage2_kernel(
     const int r_in_tile = tid >> 4;
     const int lane16 = tid & 15;
     const int64_t row = (int64_t) tile * kCsTileRows + r_in_tile;
-    if (row >= n_rows) return;
+    const bool valid = row < n_rows;
 
-    const uint8_t* raw_row = raw_head + (size_t) row * (size_t) (nb32 >> 2) * kMxBlock;
-    const CsQ81* xt = xq + (size_t) t * nb32;
     float acc = 0.0f;
-    for (int sb = lane16; sb < nb32; sb += 16) acc += exact_mxfp8_subblock_dot(raw_row, sb, xt[sb]);
+    if (valid) {
+        const uint8_t* raw_row = raw_head + (size_t) row * (size_t) (nb32 >> 2) * kMxBlock;
+        const CsQ81* xt = xq + (size_t) t * nb32;
+        for (int sb = lane16; sb < nb32; sb += 16) acc += exact_mxfp8_subblock_dot(raw_row, sb, xt[sb]);
+    }
 #pragma unroll
     for (int o = 8; o; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
-    if (lane16 == 0) atomicMax(&best[t], dev_pack_val_row(acc, (uint32_t) row));
+
+    __shared__ unsigned long long s_best[kCsTileRows];
+    if (lane16 == 0) s_best[r_in_tile] = valid ? dev_pack_val_row(acc, (uint32_t) row) : 0ull;
+    __syncthreads();
+    if (tid == 0) {
+        unsigned long long blk_best = s_best[0];
+#pragma unroll
+        for (int r = 1; r < kCsTileRows; ++r) {
+            const unsigned long long cand = s_best[r];
+            if (cand > blk_best) blk_best = cand;
+        }
+        if (blk_best != 0ull) atomicMax(&best[t], blk_best);
+    }
 }
 
 __global__ void mx_cs_extract_kernel(const unsigned long long* __restrict__ best, int rows, int32_t* __restrict__ out_ids) {

@@ -1198,6 +1198,11 @@ void test_head_screen() {
                         int best = 0;
                         for (int r = 1; r < N; ++r)
                             if (ym[(size_t) t * N + r] > ym[(size_t) t * N + best]) best = r;
+                        if (got[t] != best) {
+                            const float yg = (got[t] >= 0 && got[t] < N) ? ym[(size_t) t * N + got[t]] : -1e30f;
+                            std::printf("  mx_cs_verify mismatch T=%d t=%d: got=%d (%.6f) best=%d (%.6f)\n",
+                                        T, t, got[t], yg, best, ym[(size_t) t * N + best]);
+                        }
                         expect(got[t] == best, "mx_cs_verify_top1 exact greedy argmax parity");
                     }
                     for (void* p : {(void*) d_x, (void*) d_ym, (void*) d_xqm, (void*) d_ids}) cudaFree(p);
