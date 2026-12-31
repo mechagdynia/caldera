@@ -1,0 +1,36 @@
+{
+  "submitter": "mechagdynia",
+  "date": "2026-12-31",
+  "commit": "74f3100508",
+  "engine_version": "0.7.3",
+  "preset": "community-1",
+  "model": "Mistral-5-Nano",
+  "gpus": [
+    {
+      "name": "AMD Radeon AI PRO R9700",
+      "vram_gib": 32,
+      "power_w": 220,
+      "pcie": "5.0 x16",
+      "h2d_gbps": 55.9
+    }
+  ],
+  "ram_gib": 61,
+  "cpu": "AMD Ryzen 7 7700X, 8 cores",
+  "ram_gbps": 59.4,
+  "os": "Linux",
+  "quant": "MXFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 2741.0,
+  "prefill_64k_tps": 2190.7,
+  "decode_tps": 135.1,
+  "decode_conv_tps": 59.3,
+  "decode_struct_tps": 239.9,
+  "decode_prose_tps": 51.8,
+  "accept_conv_pct": 43.3,
+  "accept_struct_pct": 97.0,
+  "accept_prose_pct": 39.7,
+  "draft_len_conv": 2.4,
+  "draft_len_struct": 17.4,
+  "draft_len_prose": 1.8,
+  "engine_args": "--gpu 0 --max-context 59375 --kv int8"
+}
