@@ -5,6 +5,7 @@
 
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/pooled_kv.hpp"
+#include "basalt/kernels/mx_cs_verify.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/spec/draft_ctx.hpp"
@@ -113,6 +114,7 @@ public:
     const Mx8& draft_head() const { return dmap_ ? dhead_ : head_; }
     const int32_t* draft_map() const { return dmap_; }
     const uint8_t* head_screen() const { return head_screen_; }
+    const kernels::MxCsHead* cs_head() const { return cs_head_.get(); }
     /// The draft head's context rows (a subset head): a request's prompt (`prompt`, may be null) and the target's pick
     /// (`pick`, -1 none) noted, the tokens the subset lacks given spare rows (their head rows, their 2-bit copy and their
     /// map entries rewritten on `stream`). Rows only ever hold a token's own row, so a slot's draft read alongside picks
@@ -191,6 +193,7 @@ private:
     int32_t* dmap_ = nullptr;
     std::vector<int32_t> dmap_host_;
     uint8_t* head_screen_ = nullptr;   // the draft head's 2-bit copy (mx_screen)
+    std::unique_ptr<kernels::MxCsHead> cs_head_;   // lossless 2-stage Cauchy-Schwarz greedy verifier (BASALT_LMHEAD_CS_VERIFY=1)
     spec::DraftCtx dctx_;              // the subset head's spare rows: after its dbase_ own
     int64_t dbase_ = 0;
     int32_t* dctx_ids_ = nullptr;      // the spare rows' tokens, staged for their gather

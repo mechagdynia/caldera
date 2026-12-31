@@ -269,6 +269,8 @@ private:
     void shared_expert(Work& w, const MoeWeights& mw, const float* x, int rows, float* out, bool xq = false);
     void glu(Work& w, float* h, int64_t n);
     const int32_t* draw(const model::DecodeRequest& r, int t0, int rows, cudaStream_t st, std::string& err);
+    bool can_cs_verify(const model::DecodeRequest& r, int head) const;
+    void ensure_logits();
     // session_mtp.cpp
     bool mtp_history(Work& w, int64_t pos0, int rows, const int32_t* next, const float* h, std::string& err);
     void draft_chain(int n, int64_t keys);
@@ -333,6 +335,7 @@ private:
     int history_len_ = 0;
     kernels::SamplerParams sampling_;
     int head_rows_ = 0;
+    bool logits_valid_ = false;
     int64_t lookups_ = 0;
     PromptPath* prompt_ = nullptr;
     std::vector<Seg> segs_;                  // the leader's, while a batch window is staged and run

@@ -1259,6 +1259,7 @@ set(_basalt_kernel_cu_srcs
                         src/kernels/cuda/q6k_vhead.cu
                         src/kernels/cuda/q80_screen.cu
                         src/kernels/cuda/mx_screen.cu
+                        src/kernels/cuda/mx_cs_verify.cu
                         src/kernels/cuda/native_bf16.cu
                         src/kernels/cuda/dequant_bf16.cu
                         src/kernels/cuda/wait_abort.cu
@@ -1956,6 +1957,11 @@ if(Python3_Interpreter_FOUND)
     target_include_directories(mistral5_beside_test PRIVATE src include)
     target_link_libraries(mistral5_beside_test PRIVATE warnings)
     basalt_cpu_test(NAME mistral5_beside_test COMMAND mistral5_beside_test)
+
+    add_executable(mx_cs_verify_test tests/kernels/mx_cs_verify_test.cpp)
+    target_include_directories(mx_cs_verify_test PRIVATE include)
+    target_link_libraries(mx_cs_verify_test PRIVATE warnings)
+    basalt_cpu_test(NAME mx_cs_verify_test COMMAND mx_cs_verify_test)
   endif()
   # the flag tests start the executable, which cannot start on the hosted Windows runner (no cuBLAS runtime DLL,
   # as for version_flag_test); the Linux run covers the flags for every platform

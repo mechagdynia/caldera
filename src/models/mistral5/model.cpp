@@ -610,6 +610,17 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
         basalt::kernels::mx_screen_pack(draft_head().w, (int) pack_.geo.n_embd, draft_head().rows, head_screen_, nullptr);
         if (cudaDeviceSynchronize() != cudaSuccess) return {model::Status::Error, "mistral5: the draft head's copy failed"};
     }
+    if (basalt::kernels::cs_verify_enabled()) {
+        auto cs = std::make_unique<basalt::kernels::MxCsHead>();
+        std::string cs_err;
+        if (cs->pack(head_.w, (int) head_.K, head_.rows, nullptr, cs_err)) {
+            basalt::log::info("basalt mistral5", "lm_head Cauchy-Schwarz verifier enabled (%.1f MiB)",
+                              (double) cs->bytes() / (1024.0 * 1024.0));
+            cs_head_ = std::move(cs);
+        } else {
+            basalt::log::warn("basalt mistral5", "lm_head Cauchy-Schwarz verifier disabled: %s", cs_err.c_str());
+        }
+    }
     if (sidecar_meta_) {
         const Geometry& g = pack_.geo;
         auto sc = std::make_unique<MtpSidecarDevice>();

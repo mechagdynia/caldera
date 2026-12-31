@@ -8,6 +8,7 @@
 //   4. the vision glue: v_qkv_rope, v_softmax_bf16, v_unfold2, v_swiglu
 #include "basalt/models/mistral5/kernels.hpp"
 #include "basalt/kernels/f16_bits.hpp"
+#include "basalt/kernels/mx_cs_verify.hpp"
 #include "basalt/kernels/mx_screen.hpp"
 #include "basalt/kernels/bf16_gemv.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
@@ -1167,6 +1168,33 @@ void test_head_screen() {
         std::printf("head screen: rows repacked in place %s\n", same ? "the whole pack's bytes" : "DIFFER");
         expect(same, "mx_screen_pack_rows: the bytes of a whole pack");
         for (void* p : {(void*) d_h2, (void*) d_s2, (void*) d_s3}) cudaFree(p);
+    }
+    {   // Lossless 2-stage Cauchy-Schwarz bit-plane greedy verifier vs full native_mxfp8_mmvq argmax (T = 1, 4, 8).
+        basalt::kernels::MxCsHead cs;
+        std::string cs_err;
+        if (cs.pack(d_head, K, N, st, cs_err)) {
+            for (int T : {1, 4, 8}) {
+                auto hx = rnd((size_t) T * K, -1.f, 1.f, 950 + T);
+                float *d_x = dev(hx), *d_ym = zeros<float>((size_t) T * N);
+                uint8_t* d_xqm = zeros<uint8_t>((size_t) T * (size_t) (K / 32) * 36);
+                int32_t* d_ids = zeros<int32_t>(T);
+                basalt::kernels::native_quantize_q8_1(d_x, d_xqm, K, T, st);
+                basalt::kernels::native_mxfp8_mmvq(d_head, d_xqm, d_ym, K, N, T, st);
+                const bool ok_cs = cs.verify_top1(d_xqm, T, d_ids, st);
+                cudaStreamSynchronize(st);
+                if (ok_cs) {
+                    const auto ym = host(d_ym, (size_t) T * N);
+                    const auto got = host(d_ids, T);
+                    for (int t = 0; t < T; ++t) {
+                        int best = 0;
+                        for (int r = 1; r < N; ++r)
+                            if (ym[(size_t) t * N + r] > ym[(size_t) t * N + best]) best = r;
+                        expect(got[t] == best, "mx_cs_verify_top1 exact greedy argmax parity");
+                    }
+                }
+                for (void* p : {(void*) d_x, (void*) d_ym, (void*) d_xqm, (void*) d_ids}) cudaFree(p);
+            }
+        }
     }
     for (void* p : {(void*) d_head, (void*) d_screen, (void*) d_scr, (void*) d_y, (void*) d_xq, (void*) d_id, (void*) d_lp,
                     (void*) d_list, (void*) d_cnt, (void*) d_ex})
