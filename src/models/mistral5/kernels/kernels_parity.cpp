@@ -430,17 +430,78 @@ void test_gdp() {
         const size_t exq_b = (size_t) br * (size_t) (bn_embd / 32) * 36;
         const size_t hq_b = (size_t) (br * bk) * (size_t) (bn_ff / 32) * 36;
         uint8_t *d_exq = zeros<uint8_t>(exq_b), *d_hq_g = zeros<uint8_t>(hq_b), *d_hq_s = zeros<uint8_t>(hq_b);
-        basalt::kernels::native_quantize_q8_1(d_bx, d_exq, bn_embd, br, nullptr);
+        cudaStream_t bstream = nullptr;
+        cudaStreamCreate(&bstream);
+        basalt::kernels::native_quantize_q8_1(d_bx, d_exq, bn_embd, br, bstream);
+        cudaStreamSynchronize(bstream);
         BesideArgs ba{d_ptr, d_start, d_ng, d_tok, d_exq, d_hq_g, br, bk, bn_embd, bn_ff, 7.0f};
 
         float *d_Sg = dev(S0), *d_og = zeros<float>((size_t) br * H * kGdpV);
         float *d_Sr = dev(S0), *d_or = zeros<float>((size_t) br * H * kGdpV);
-        gdp_scan(d_conv, d_ab, ABW, d_Sr, d_Sr, br, s, d_or, nullptr);
-        const bool g_ran = gdp_scan_beside(d_conv, d_ab, ABW, d_Sg, d_Sg, br, s, d_og, ba, nullptr);
+        gdp_scan(d_conv, d_ab, ABW, d_Sr, d_Sr, br, s, d_or, bstream);
+        const bool g_ran = gdp_scan_beside(d_conv, d_ab, ABW, d_Sg, d_Sg, br, s, d_og, ba, bstream);
+        cudaStreamSynchronize(bstream);
         if (g_ran) {
             expect(host(d_og, (size_t) br * H * kGdpV) == host(d_or, (size_t) br * H * kGdpV),
                    "gdp_scan_beside output is bitwise gdp_scan");
             expect(host(d_Sg, S.size()) == host(d_Sr, S.size()), "gdp_scan_beside state is bitwise gdp_scan");
+            // Independent CPU reference for beside W1 (MXFP4 dot + capped ReLU^2 + q8_1) on the 3 resident entries.
+            const auto h_exq = host(d_exq, exq_b);
+            const auto h_hq = host(d_hq_g, hq_b);
+            auto f16_to_f32 = [](uint16_t h) -> float {
+                const uint32_t sgn = (uint32_t) (h & 0x8000u) << 16, exp = (h >> 10) & 31u, m = h & 1023u;
+                uint32_t u = exp == 0 ? (m == 0 ? sgn : 0u) : (sgn | ((exp + 112u) << 23) | (m << 13));
+                float out = 0.0f;
+                std::memcpy(&out, &u, 4);
+                return out;
+            };
+            auto e8m0_half = [](uint8_t e) -> float {
+                const uint32_t bits = e < 2 ? (uint32_t) 0x00200000u << e : (uint32_t) (e - 1) << 23;
+                float out = 0.0f;
+                std::memcpy(&out, &bits, 4);
+                return out;
+            };
+            static constexpr int8_t kLut[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
+            const int nb = bn_embd / 32, ntiles = bn_ff / 32;
+            const size_t row_b = (size_t) nb * 17;
+            std::vector<double> ref_y((size_t) 3 * bn_ff, 0.0);
+            std::vector<float> got_y((size_t) 3 * bn_ff, 0.0f);
+            for (int e = 0; e < 3; ++e) {
+                const std::vector<uint8_t>& blob = e < 2 ? blob0 : blob1;
+                const int tok = h_tok[(size_t) e];
+                for (int r = 0; r < bn_ff; ++r) {
+                    float acc = 0.0f;
+                    for (int b = 0; b < nb; ++b) {
+                        const uint8_t* wblk = blob.data() + (size_t) r * row_b + (size_t) b * 17;
+                        const uint8_t* xblk = h_exq.data() + ((size_t) tok * nb + b) * 36;
+                        uint16_t dx_h = 0;
+                        std::memcpy(&dx_h, xblk, 2);
+                        const float dx = f16_to_f32(dx_h);
+                        int sumi = 0;
+                        for (int j = 0; j < 16; ++j) {
+                            const uint8_t byte = wblk[1 + j];
+                            sumi += (int) kLut[byte & 15u] * (int) (int8_t) xblk[4 + j];
+                            sumi += (int) kLut[byte >> 4] * (int) (int8_t) xblk[4 + j + 16];
+                        }
+                        acc += e8m0_half(wblk[0]) * dx * (float) sumi;
+                    }
+                    const float v = std::max(7.0f * std::tanh(acc / 7.0f), 0.0f);
+                    ref_y[(size_t) e * bn_ff + r] = (double) (v * v);
+                }
+                for (int tl = 0; tl < ntiles; ++tl) {
+                    const uint8_t* qblk = h_hq.data() + ((size_t) e * ntiles + tl) * 36;
+                    uint16_t d_h = 0;
+                    std::memcpy(&d_h, qblk, 2);
+                    const float d = f16_to_f32(d_h);
+                    for (int j = 0; j < 32; ++j) got_y[(size_t) e * bn_ff + tl * 32 + j] = d * (float) (int8_t) qblk[4 + j];
+                }
+            }
+            expect(rel_err(got_y, ref_y, 1e-2) < 2e-2, "gdp_scan_beside hq matches CPU MXFP4 W1 + ReLU^2 + q8_1 ref");
+            // Cold/skipped entries [3..br*bk) must remain zeroed.
+            const size_t cold_off = (size_t) 3 * ntiles * 36;
+            bool cold_zero = true;
+            for (size_t i = cold_off; i < hq_b; ++i) cold_zero &= h_hq[i] == 0;
+            expect(cold_zero, "gdp_scan_beside skips cold entries past grp_start[n_groups]");
         }
 
         // sdsa_prep_beside: verify kv_store + idx_prepare outputs match separate launches AND hq matches gdp_scan_beside.
@@ -459,12 +520,13 @@ void test_gdp() {
         float *d_qw_r = zeros<float>((size_t) br * 4), *d_qw_g = zeros<float>((size_t) br * 4);
         SdsaCache cr{d_kv_r, d_ix_r, KvFmt::Int8, kv_cs};
         SdsaCache cg{d_kv_g, d_ix_g, KvFmt::Int8, kv_cs};
-        kv_store(d_kvi, d_kvi + kSdsaHeadDim, ld_kv, d_pos, br, cr, nullptr);
-        idx_prepare(d_iq, d_kw, ld_kw, d_kn, d_kb, 1e-5f, d_pos, br, 4, 0.1f, cr, d_qf_r, d_qw_r, nullptr);
+        kv_store(d_kvi, d_kvi + kSdsaHeadDim, ld_kv, d_pos, br, cr, bstream);
+        idx_prepare(d_iq, d_kw, ld_kw, d_kn, d_kb, 1e-5f, d_pos, br, 4, 0.1f, cr, d_qf_r, d_qw_r, bstream);
         BesideArgs ba_s = ba;
         ba_s.hq = d_hq_s;
         const bool s_ran = sdsa_prep_beside(d_kvi, d_kvi + kSdsaHeadDim, ld_kv, d_iq, d_kw, ld_kw, d_kn, d_kb, 1e-5f,
-                                            d_pos, br, 4, 0.1f, cg, d_qf_g, d_qw_g, ba_s, nullptr);
+                                            d_pos, br, 4, 0.1f, cg, d_qf_g, d_qw_g, ba_s, bstream);
+        cudaStreamSynchronize(bstream);
         if (s_ran) {
             expect(host(d_kv_g, (size_t) br * kv_cs) == host(d_kv_r, (size_t) br * kv_cs),
                    "sdsa_prep_beside kv_store is bitwise");
@@ -475,6 +537,7 @@ void test_gdp() {
             expect(host(d_qw_g, (size_t) br * 4) == host(d_qw_r, (size_t) br * 4), "sdsa_prep_beside qw is bitwise");
             if (g_ran) expect(host(d_hq_s, hq_b) == host(d_hq_g, hq_b), "beside hq matches across GDP and SDSA");
         }
+        cudaStreamDestroy(bstream);
         for (void* p : {(void*) d_b0, (void*) d_b1, (void*) d_ptr, (void*) d_start, (void*) d_ng, (void*) d_tok,
                         (void*) d_bx, (void*) d_exq, (void*) d_hq_g, (void*) d_hq_s, (void*) d_Sg, (void*) d_og,
                         (void*) d_Sr, (void*) d_or, (void*) d_kvi, (void*) d_iq, (void*) d_kw, (void*) d_kn,

@@ -48,7 +48,7 @@ inline BesideUnit beside_decode_unit(int block_id, int wave_id, int first_wg, in
     return u;
 }
 
-/// Exact byte offset in `hq` for `(entry, row_tile)` — matches `mxfp4_down_col_kernel` (`(e * (n_ff / 32) + b) * 36`).
+/// Exact byte offset in `hq` for `(entry, row_tile)` - matches `mxfp4_down_col_kernel` (`(e * (n_ff / 32) + b) * 36`).
 inline size_t beside_hq_byte_offset(int entry, int row_tile, int n_ff) {
     return ((size_t) entry * (size_t) (n_ff / 32) + (size_t) row_tile) * (size_t) kBesideQ8Bytes;
 }
