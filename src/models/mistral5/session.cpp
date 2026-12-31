@@ -370,6 +370,11 @@ void* Session::alloc(size_t bytes, bool& ok) { return core::device_take(bufs_, b
 bool Session::init(std::string& err) {
     stream_ = m_.stream();   // every session's: a slot's work never runs beside another's on the shared buffers
     side_ = m_.side(), fork_ev_ = m_.fork_ev(), join_ev_ = m_.join_ev();
+    if (const kernels::MxCsHead* cs = m_.cs_head(); cs && cs->valid()) {
+        std::string cs_err;
+        if (!cs->make_scratch(cs_scratch_, cs_err))
+            basalt::log::warn("basalt mistral5", "session lm_head Cauchy-Schwarz verifier disabled: %s", cs_err.c_str());
+    }
     for (cudaEvent_t& e : stage_ev_)
         if (cudaEventCreateWithFlags(&e, cudaEventDisableTiming) != cudaSuccess) {
             err = "cannot create an event";

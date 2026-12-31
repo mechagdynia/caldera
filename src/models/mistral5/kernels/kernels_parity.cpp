@@ -1171,18 +1171,27 @@ void test_head_screen() {
     }
     {   // Lossless 2-stage Cauchy-Schwarz bit-plane greedy verifier vs full native_mxfp8_mmvq argmax (T = 1, 4, 8).
         basalt::kernels::MxCsHead cs;
+        basalt::kernels::MxCsScratch cs_scratch;
         std::string cs_err;
-        if (cs.pack(d_head, K, N, st, cs_err)) {
-            for (int T : {1, 4, 8}) {
-                auto hx = rnd((size_t) T * K, -1.f, 1.f, 950 + T);
-                float *d_x = dev(hx), *d_ym = zeros<float>((size_t) T * N);
-                uint8_t* d_xqm = zeros<uint8_t>((size_t) T * (size_t) (K / 32) * 36);
-                int32_t* d_ids = zeros<int32_t>(T);
-                basalt::kernels::native_quantize_q8_1(d_x, d_xqm, K, T, st);
-                basalt::kernels::native_mxfp8_mmvq(d_head, d_xqm, d_ym, K, N, T, st);
-                const bool ok_cs = cs.verify_top1(d_xqm, T, d_ids, st);
-                cudaStreamSynchronize(st);
-                if (ok_cs) {
+        expect(cs.pack(d_head, K, N, st, cs_err), "mx_cs_verify pack succeeds");
+        if (cs.valid()) {
+            const bool scratch_ready = cs.make_scratch(cs_scratch, cs_err);
+            expect(scratch_ready, "mx_cs_verify session scratch allocates");
+            if (scratch_ready) {
+                for (int T : {1, 4, 8}) {
+                    auto hx = rnd((size_t) T * K, -1.f, 1.f, 950 + T);
+                    float *d_x = dev(hx), *d_ym = zeros<float>((size_t) T * N);
+                    uint8_t* d_xqm = zeros<uint8_t>((size_t) T * (size_t) (K / 32) * 36);
+                    int32_t* d_ids = zeros<int32_t>(T);
+                    basalt::kernels::native_quantize_q8_1(d_x, d_xqm, K, T, st);
+                    basalt::kernels::native_mxfp8_mmvq(d_head, d_xqm, d_ym, K, N, T, st);
+                    const bool ok_cs = cs.verify_top1(d_xqm, T, d_ids, cs_scratch, st);
+                    expect(ok_cs, "mx_cs_verify_top1 succeeds");
+                    cudaStreamSynchronize(st);
+                    if (!ok_cs) {
+                        for (void* p : {(void*) d_x, (void*) d_ym, (void*) d_xqm, (void*) d_ids}) cudaFree(p);
+                        continue;
+                    }
                     const auto ym = host(d_ym, (size_t) T * N);
                     const auto got = host(d_ids, T);
                     for (int t = 0; t < T; ++t) {
@@ -1191,8 +1200,8 @@ void test_head_screen() {
                             if (ym[(size_t) t * N + r] > ym[(size_t) t * N + best]) best = r;
                         expect(got[t] == best, "mx_cs_verify_top1 exact greedy argmax parity");
                     }
+                    for (void* p : {(void*) d_x, (void*) d_ym, (void*) d_xqm, (void*) d_ids}) cudaFree(p);
                 }
-                for (void* p : {(void*) d_x, (void*) d_ym, (void*) d_xqm, (void*) d_ids}) cudaFree(p);
             }
         }
     }

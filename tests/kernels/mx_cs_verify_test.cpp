@@ -11,17 +11,30 @@
 #include <cstdio>
 #include <cstdlib>
 #include <random>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace {
 
 using namespace basalt::kernels;
 
+using CsVerifyTop1 = bool (MxCsHead::*)(const void*, int, int32_t*, const MxCsScratch&, void*) const;
+static_assert(std::is_same_v<decltype(&MxCsHead::verify_top1), CsVerifyTop1>);
+static_assert(!std::is_copy_constructible_v<MxCsScratch> && std::is_move_constructible_v<MxCsScratch>);
+
 void check(bool cond, const char* msg) {
     if (!cond) {
         std::fprintf(stderr, "FAIL: %s\n", msg);
         std::exit(1);
     }
+}
+
+void test_session_scratch_ownership() {
+    MxCsScratch first, second;
+    check(!first.valid() && !second.valid(), "each session starts with unallocated CS scratch");
+    MxCsScratch moved(std::move(first));
+    check(!first.valid() && !moved.valid() && !second.valid(), "CS scratch has move-only session ownership");
 }
 
 void test_f16_round_up() {
@@ -105,6 +118,7 @@ void test_cs_soundness_and_exact_argmax() {
 }  // namespace
 
 int main() {
+    test_session_scratch_ownership();
     test_f16_round_up();
     test_pack_val_row_ordering();
     test_cs_soundness_and_exact_argmax();

@@ -13,6 +13,7 @@
 #include <cmath>
 #include <cstdint>
 #include <string>
+#include <utility>
 
 namespace basalt::kernels {
 
@@ -26,13 +27,15 @@ struct MxCsHead::Impl {
     uint4* hi4 = nullptr;
     uint16_t* d32 = nullptr;                // [n_rows][nb32] FP16 per-32 scale
     uint16_t* rho_sb = nullptr;             // [n_rows][kCsRhoGroups] FP16 rounded-UP residual L2 norm
-    // Reusable scratch for up to kCsMaxRows tokens
+    size_t total_bytes = 0;
+};
+
+struct MxCsScratch::Impl {
     float* d_x_norm_sb = nullptr;           // [kCsMaxRows][kCsRhoGroups]
     float* d_tile_hi = nullptr;             // [kCsMaxRows][n_tiles]
     float* d_max_lo = nullptr;              // [kCsMaxRows]
     unsigned long long* d_seed_best = nullptr;   // [kCsMaxRows]
     unsigned long long* d_best = nullptr;        // [kCsMaxRows]
-    size_t total_bytes = 0;
 };
 
 #if defined(__HIPCC__)
@@ -319,21 +322,12 @@ bool MxCsHead::pack(const void* head_mxfp8, int n_in, int64_t n_rows, void* stre
     const size_t hi4_b = (size_t) n_rows * p->nb32 * sizeof(uint4);
     const size_t d32_b = (size_t) n_rows * p->nb32 * sizeof(uint16_t);
     const size_t rho_b = (size_t) n_rows * kCsRhoGroups * sizeof(uint16_t);
-    const size_t xnorm_b = (size_t) kCsMaxRows * kCsRhoGroups * sizeof(float);
-    const size_t tilehi_b = (size_t) kCsMaxRows * p->n_tiles * sizeof(float);
-    const size_t maxlo_b = (size_t) kCsMaxRows * sizeof(float);
-    const size_t best_b = (size_t) kCsMaxRows * sizeof(unsigned long long);
     const size_t sub_err_b = (size_t) n_rows * p->nb32 * sizeof(float);
 
     float* d_sub_err2 = nullptr;
     bool ok = cudaMalloc(&p->hi4, hi4_b) == cudaSuccess &&
               cudaMalloc(&p->d32, d32_b) == cudaSuccess &&
               cudaMalloc(&p->rho_sb, rho_b) == cudaSuccess &&
-              cudaMalloc(&p->d_x_norm_sb, xnorm_b) == cudaSuccess &&
-              cudaMalloc(&p->d_tile_hi, tilehi_b) == cudaSuccess &&
-              cudaMalloc(&p->d_max_lo, maxlo_b) == cudaSuccess &&
-              cudaMalloc(&p->d_seed_best, best_b) == cudaSuccess &&
-              cudaMalloc(&p->d_best, best_b) == cudaSuccess &&
               cudaMalloc(&d_sub_err2, sub_err_b) == cudaSuccess;
     if (!ok) {
         if (d_sub_err2) (void) cudaFree(d_sub_err2);
@@ -359,7 +353,7 @@ bool MxCsHead::pack(const void* head_mxfp8, int n_in, int64_t n_rows, void* stre
         err = std::string("mx_cs_verify: pack failed: ") + cudaGetErrorString(ce);
         return false;
     }
-    p->total_bytes = hi4_b + d32_b + rho_b + xnorm_b + tilehi_b + maxlo_b + 2 * best_b;
+    p->total_bytes = hi4_b + d32_b + rho_b;
     impl_ = p;
     return true;
 #else
@@ -372,9 +366,7 @@ bool MxCsHead::pack(const void* head_mxfp8, int n_in, int64_t n_rows, void* stre
 void MxCsHead::destroy() {
     if (!impl_) return;
 #if defined(__HIPCC__)
-    for (void* p : {(void*) impl_->hi4, (void*) impl_->d32, (void*) impl_->rho_sb, (void*) impl_->d_x_norm_sb,
-                    (void*) impl_->d_tile_hi, (void*) impl_->d_max_lo, (void*) impl_->d_seed_best,
-                    (void*) impl_->d_best})
+    for (void* p : {(void*) impl_->hi4, (void*) impl_->d32, (void*) impl_->rho_sb})
         if (p) (void) cudaFree(p);
 #endif
     delete impl_;
@@ -383,24 +375,62 @@ void MxCsHead::destroy() {
 
 size_t MxCsHead::bytes() const { return impl_ ? impl_->total_bytes : 0; }
 
-bool MxCsHead::verify_top1(const void* x_q8_1, int rows, int32_t* out_ids, void* stream) const {
+bool MxCsHead::make_scratch(MxCsScratch& scratch, std::string& err) const {
+    scratch.impl_.reset();
 #if defined(__HIPCC__)
-    if (!impl_ || !x_q8_1 || !out_ids || rows < 1 || rows > kCsMaxRows) return false;
+    if (!impl_) {
+        err = "mx_cs_verify: the head is not packed";
+        return false;
+    }
     const Impl& p = *impl_;
+    std::shared_ptr<MxCsScratch::Impl> s(new MxCsScratch::Impl(), [](MxCsScratch::Impl* p) {
+        for (void* v : {(void*) p->d_x_norm_sb, (void*) p->d_tile_hi, (void*) p->d_max_lo,
+                        (void*) p->d_seed_best, (void*) p->d_best})
+            if (v) (void) cudaFree(v);
+        delete p;
+    });
+    const size_t xnorm_b = (size_t) kCsMaxRows * kCsRhoGroups * sizeof(float);
+    const size_t tilehi_b = (size_t) kCsMaxRows * p.n_tiles * sizeof(float);
+    const size_t maxlo_b = (size_t) kCsMaxRows * sizeof(float);
+    const size_t best_b = (size_t) kCsMaxRows * sizeof(unsigned long long);
+    const bool ok = cudaMalloc(&s->d_x_norm_sb, xnorm_b) == cudaSuccess &&
+                    cudaMalloc(&s->d_tile_hi, tilehi_b) == cudaSuccess &&
+                    cudaMalloc(&s->d_max_lo, maxlo_b) == cudaSuccess &&
+                    cudaMalloc(&s->d_seed_best, best_b) == cudaSuccess &&
+                    cudaMalloc(&s->d_best, best_b) == cudaSuccess;
+    if (!ok) {
+        (void) cudaGetLastError();
+        err = "mx_cs_verify: out of device memory for session scratch";
+        return false;
+    }
+    scratch.impl_ = std::move(s);
+    return true;
+#else
+    err = "mx_cs_verify: HIP backend only";
+    return false;
+#endif
+}
+
+bool MxCsHead::verify_top1(const void* x_q8_1, int rows, int32_t* out_ids, const MxCsScratch& scratch,
+                           void* stream) const {
+#if defined(__HIPCC__)
+    if (!impl_ || !scratch.impl_ || !x_q8_1 || !out_ids || rows < 1 || rows > kCsMaxRows) return false;
+    const Impl& p = *impl_;
+    const MxCsScratch::Impl& s = *scratch.impl_;
     const cudaStream_t st = (cudaStream_t) stream;
     const CsQ81* xq = static_cast<const CsQ81*>(x_q8_1);
     mx_cs_xnorm_kernel<<<(unsigned) rows, 32, 0, st>>>(
-        xq, p.nb32, rows, p.d_x_norm_sb, p.d_max_lo, p.d_seed_best, p.d_best);
+        xq, p.nb32, rows, s.d_x_norm_sb, s.d_max_lo, s.d_seed_best, s.d_best);
     mx_cs_stage1_kernel<<<(unsigned) p.n_tiles, 256, 0, st>>>(
-        p.hi4, p.d32, p.rho_sb, xq, p.d_x_norm_sb, p.nb32, p.n_rows, p.n_tiles, rows, p.d_tile_hi, p.d_seed_best);
+        p.hi4, p.d32, p.rho_sb, xq, s.d_x_norm_sb, p.nb32, p.n_rows, p.n_tiles, rows, s.d_tile_hi, s.d_seed_best);
     mx_cs_seed_kernel<<<(unsigned) rows, 32, 0, st>>>(
-        p.raw_head, xq, p.nb32, rows, p.d_seed_best, p.d_max_lo, p.d_best);
+        p.raw_head, xq, p.nb32, rows, s.d_seed_best, s.d_max_lo, s.d_best);
     mx_cs_stage2_kernel<<<dim3((unsigned) p.n_tiles, (unsigned) rows), 256, 0, st>>>(
-        p.raw_head, xq, p.nb32, p.n_rows, p.n_tiles, p.d_tile_hi, p.d_max_lo, p.d_best);
-    mx_cs_extract_kernel<<<1, 32, 0, st>>>(p.d_best, rows, out_ids);
+        p.raw_head, xq, p.nb32, p.n_rows, p.n_tiles, s.d_tile_hi, s.d_max_lo, s.d_best);
+    mx_cs_extract_kernel<<<1, 32, 0, st>>>(s.d_best, rows, out_ids);
     return cudaGetLastError() == cudaSuccess;
 #else
-    (void) x_q8_1; (void) rows; (void) out_ids; (void) stream;
+    (void) x_q8_1; (void) rows; (void) out_ids; (void) scratch; (void) stream;
     return false;
 #endif
 }

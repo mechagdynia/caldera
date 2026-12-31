@@ -282,6 +282,7 @@ private:
 
     Mistral5Model& m_;
     const Geometry& g_;
+    kernels::MxCsScratch cs_scratch_;
     cudaStream_t stream_ = nullptr;
     // a window's routed experts run beside the block's mixer and shared expert: forked to side_ after the block's
     // reads, joined before their merge

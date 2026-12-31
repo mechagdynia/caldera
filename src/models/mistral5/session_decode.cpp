@@ -58,7 +58,7 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
         const int32_t* p = nullptr;
         if (use_cs) {
             bk::native_quantize_q8_1(tap_ + (size_t) (n - head) * g_.n_embd, w_.xq, g_.n_embd, head, stream_);
-            if (m_.cs_head()->verify_top1(w_.xq, head, pick_, stream_) &&
+            if (m_.cs_head()->verify_top1(w_.xq, head, pick_, cs_scratch_, stream_) &&
                 cudaMemcpyAsync(pick_h_, pick_, (size_t) head * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_) ==
                     cudaSuccess) {
                 if (!prepare_sampling(r, t0, head, stream_, err)) return {model::Status::Error, "mistral5: " + err};

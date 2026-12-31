@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -192,6 +193,22 @@ inline void cs_verify_ref_cpu(const float* W, const float* X, int V, int K, int 
     if (surviving_tiles) *surviving_tiles = total_surviving;
 }
 
+/// A session's reusable device scratch for the lossless CS verifier.
+class MxCsScratch {
+public:
+    MxCsScratch() = default;
+    MxCsScratch(const MxCsScratch&) = delete;
+    MxCsScratch& operator=(const MxCsScratch&) = delete;
+    MxCsScratch(MxCsScratch&&) noexcept = default;
+    MxCsScratch& operator=(MxCsScratch&&) noexcept = default;
+    bool valid() const { return impl_ != nullptr; }
+
+private:
+    friend class MxCsHead;
+    struct Impl;
+    std::shared_ptr<Impl> impl_;
+};
+
 /// GPU handle for the lossless 2-stage Cauchy-Schwarz bit-plane MXFP8 greedy lm_head verifier.
 class MxCsHead {
 public:
@@ -206,10 +223,13 @@ public:
     void destroy();
     bool valid() const { return impl_ != nullptr; }
     size_t bytes() const;
+    /// Allocates reusable device scratch owned by one session.
+    bool make_scratch(MxCsScratch& scratch, std::string& err) const;
 
     /// Exact greedy argmax over `rows` (1..kCsMaxRows) q8_1 activations into device `out_ids[0..rows)`.
     /// Returns false if unsupported (caller falls back to full native_mxfp8_mmvq + draw).
-    bool verify_top1(const void* x_q8_1, int rows, int32_t* out_ids, void* stream) const;
+    bool verify_top1(const void* x_q8_1, int rows, int32_t* out_ids, const MxCsScratch& scratch,
+                     void* stream) const;
 
 private:
     struct Impl;
