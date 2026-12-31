@@ -6,10 +6,12 @@
 
 #include "basalt/models/mistral5/kernels.hpp"
 
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 
 namespace basalt::models::mistral5 {
 
@@ -51,12 +53,23 @@ using v8bf = __bf16 __attribute__((ext_vector_type(8)));
 using v8s = short __attribute__((ext_vector_type(8)));
 
 inline bool device_is_gfx12() {
-    static const bool ok = [] {
-        int dev = 0;
-        hipDeviceProp_t prop{};
-        if (hipGetDevice(&dev) != hipSuccess || hipGetDeviceProperties(&prop, dev) != hipSuccess) return false;
-        return prop.warpSize == 32 && std::strncmp(prop.gcnArchName, "gfx12", 5) == 0;
-    }();
+    int dev = 0;
+    if (hipGetDevice(&dev) != hipSuccess || dev < 0) return false;
+    static std::atomic<int> cache[64];   // 0: unknown, 1: no, 2: yes
+    if (dev < 64) {
+        const int cached = cache[dev].load(std::memory_order_acquire);
+        if (cached != 0) return cached == 2;
+    }
+    hipDeviceProp_t prop{};
+    bool ok = false;
+    if (hipGetDeviceProperties(&prop, dev) == hipSuccess && prop.warpSize == 32) {
+        auto match_arch = [](const char* arch, const char* target) {
+            const size_t n = std::strlen(target);
+            return std::strncmp(arch, target, n) == 0 && (arch[n] == '\0' || arch[n] == ':');
+        };
+        ok = match_arch(prop.gcnArchName, "gfx1200") || match_arch(prop.gcnArchName, "gfx1201");
+    }
+    if (dev < 64) cache[dev].store(ok ? 2 : 1, std::memory_order_release);
     return ok;
 }
 
@@ -322,7 +335,7 @@ void attend_rows_gfx12_kernel(const float* __restrict__ q, int64_t ld_q,
                               int rows, int heads, int top_k, float scale,
                               const uint8_t* __restrict__ cache, size_t rb, float* __restrict__ out) {
 #if defined(BASALT_MQA_GFX12_DEV)
-    __shared__ alignas(16) uint32_t s_q[kGfx12MqaWaves][16][4][32];
+    __shared__ __align__(16) uint32_t s_q[kGfx12MqaWaves][16][4][32];
     const int tid = (int) threadIdx.x;
     const int lane = tid & 31;
     const int warp = __builtin_amdgcn_readfirstlane(tid >> 5);
@@ -397,7 +410,7 @@ void attend_chunk_gfx12_kernel(const float* __restrict__ q, int64_t ld_q,
                                const uint8_t* const* __restrict__ row_cache, size_t rb,
                                int chunks, Part* __restrict__ parts, float* __restrict__ outs, int r0) {
 #if defined(BASALT_MQA_GFX12_DEV)
-    __shared__ alignas(16) uint32_t s_q[kGfx12MqaWaves][16][4][32];
+    __shared__ __align__(16) uint32_t s_q[kGfx12MqaWaves][16][4][32];
     const int tid = (int) threadIdx.x;
     const int lane = tid & 31;
     const int warp = __builtin_amdgcn_readfirstlane(tid >> 5);
