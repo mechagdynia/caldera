@@ -7,6 +7,7 @@
 //   3. the sparse MQA: kv_store (FP8, int8) and sdsa_attend over the stored rows; idx_prepare, idx_scores, idx_topk
 //   4. the vision glue: v_qkv_rope, v_softmax_bf16, v_unfold2, v_swiglu
 #include "basalt/models/mistral5/kernels.hpp"
+#include "basalt/kernels/f16_bits.hpp"
 #include "basalt/kernels/mx_screen.hpp"
 #include "basalt/kernels/bf16_gemv.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
@@ -449,11 +450,7 @@ void test_gdp() {
             const auto h_exq = host(d_exq, exq_b);
             const auto h_hq = host(d_hq_g, hq_b);
             auto f16_to_f32 = [](uint16_t h) -> float {
-                const uint32_t sgn = (uint32_t) (h & 0x8000u) << 16, exp = (h >> 10) & 31u, m = h & 1023u;
-                uint32_t u = exp == 0 ? (m == 0 ? sgn : 0u) : (sgn | ((exp + 112u) << 23) | (m << 13));
-                float out = 0.0f;
-                std::memcpy(&out, &u, 4);
-                return out;
+                return basalt::kernels::f32_from_f16(h);
             };
             auto e8m0_half = [](uint8_t e) -> float {
                 const uint32_t bits = e < 2 ? (uint32_t) 0x00200000u << e : (uint32_t) (e - 1) << 23;
@@ -496,7 +493,30 @@ void test_gdp() {
                     for (int j = 0; j < 32; ++j) got_y[(size_t) e * bn_ff + tl * 32 + j] = d * (float) (int8_t) qblk[4 + j];
                 }
             }
-            expect(rel_err(got_y, ref_y, 1e-2) < 2e-2, "gdp_scan_beside hq matches CPU MXFP4 W1 + ReLU^2 + q8_1 ref");
+            bool q8_values_ok = true, q8_sums_ok = true;
+            for (int e = 0; e < 3; ++e) {
+                for (int tl = 0; tl < ntiles; ++tl) {
+                    const uint8_t* qblk = h_hq.data() + ((size_t) e * ntiles + tl) * 36;
+                    uint16_t d_h = 0, s_h = 0;
+                    std::memcpy(&d_h, qblk, 2);
+                    std::memcpy(&s_h, qblk + 2, 2);
+                    const float block_d = f16_to_f32(d_h), ds_sum = f16_to_f32(s_h);
+                    double ref_sum = 0.0, dequant_sum = 0.0;
+                    for (int j = 0; j < 32; ++j) {
+                        const size_t i = (size_t) e * bn_ff + (size_t) tl * 32 + j;
+                        const float ref = (float) ref_y[i];
+                        q8_values_ok &= std::fabs(got_y[i] - ref) <= 0.6f * block_d + 1e-3f;
+                        ref_sum += ref;
+                        dequant_sum += got_y[i];
+                    }
+                    const float half_sum_tol = std::max(1e-3f, std::fabs((float) ref_sum) * 5e-4f);
+                    const float quant_sum_tol = 32.0f * (0.6f * block_d + 1e-3f) + half_sum_tol;
+                    q8_sums_ok &= std::fabs(ds_sum - (float) ref_sum) <= quant_sum_tol &&
+                                  std::fabs(ds_sum - (float) dequant_sum) <= quant_sum_tol;
+                }
+            }
+            expect(q8_values_ok, "gdp_scan_beside hq q8_1 values match CPU MXFP4 W1 + ReLU^2 within block quantization");
+            expect(q8_sums_ok, "gdp_scan_beside hq q8_1 ds sums match reference and dequantized tile sums");
             // Cold/skipped entries [3..br*bk) must remain zeroed.
             const size_t cold_off = (size_t) 3 * ntiles * 36;
             bool cold_zero = true;
