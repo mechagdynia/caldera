@@ -32,5 +32,6 @@
   "draft_len_conv": 2.4,
   "draft_len_struct": 17.4,
   "draft_len_prose": 1.8,
-  "engine_args": "--gpu 0 --max-context 59375 --kv int8"
+  "engine_args": "--gpu 0 --max-context 59375 --kv int8",
+  "notes": "220W power cap, -40mV UV, 1330 MHz VRAM, COMPUTE profile, amdgpu flags (aspm=0, num_kcq=1, sdma_phase_quantum=255)"
 }
