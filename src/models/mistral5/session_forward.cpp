@@ -548,7 +548,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
     if (head > 0) mx8(w, m_.head(), hn + (size_t) (rows - head) * E, head, logits_);
 }
 
-const int32_t* Session::draw(const model::DecodeRequest& r, int t0, int rows, cudaStream_t st, std::string& err) {
+bool Session::prepare_sampling(const model::DecodeRequest& r, int t0, int rows, cudaStream_t st, std::string& err) {
     bk::SamplerParams sp;
     if (r.sampling) sp = *r.sampling;
     else sp.greedy = true;
@@ -564,7 +564,7 @@ const int32_t* Session::draw(const model::DecodeRequest& r, int t0, int rows, cu
             if (!ok) {
                 cudaGetLastError();
                 err = "out of device memory for the sampling history";
-                return nullptr;
+                return false;
             }
             d_hist_len_ = n;
         }
@@ -572,7 +572,12 @@ const int32_t* Session::draw(const model::DecodeRequest& r, int t0, int rows, cu
                         st);
     }
     sampling_ = sp;
-    bk::sample_tokens(logits_, rows, g_.n_vocab, history_len_ > 0 ? d_hist_ : nullptr, history_len_, sp, pick_, st);
+    return true;
+}
+
+const int32_t* Session::draw(const model::DecodeRequest& r, int t0, int rows, cudaStream_t st, std::string& err) {
+    if (!prepare_sampling(r, t0, rows, st, err)) return nullptr;
+    bk::sample_tokens(logits_, rows, g_.n_vocab, history_len_ > 0 ? d_hist_ : nullptr, history_len_, sampling_, pick_, st);
     if (cudaMemcpyAsync(pick_h_, pick_, (size_t) rows * 4, cudaMemcpyDeviceToHost, st) != cudaSuccess) {
         err = "the pick failed";
         return nullptr;

@@ -268,6 +268,7 @@ private:
     bool prompt_end(std::string& err);
     void shared_expert(Work& w, const MoeWeights& mw, const float* x, int rows, float* out, bool xq = false);
     void glu(Work& w, float* h, int64_t n);
+    bool prepare_sampling(const model::DecodeRequest& r, int t0, int rows, cudaStream_t st, std::string& err);
     const int32_t* draw(const model::DecodeRequest& r, int t0, int rows, cudaStream_t st, std::string& err);
     bool can_cs_verify(const model::DecodeRequest& r, int head) const;
     void ensure_logits();

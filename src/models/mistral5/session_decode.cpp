@@ -61,6 +61,7 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
             if (m_.cs_head()->verify_top1(w_.xq, head, pick_, stream_) &&
                 cudaMemcpyAsync(pick_h_, pick_, (size_t) head * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_) ==
                     cudaSuccess) {
+                if (!prepare_sampling(r, t0, head, stream_, err)) return {model::Status::Error, "mistral5: " + err};
                 p = pick_h_;
             } else {
                 ensure_logits();
@@ -112,7 +113,10 @@ model::Result Session::row_logprobs(int row0, int n, const int32_t* picks, int t
 
 model::Result Session::copy_logits(int row, float* out) {
     if (row < 0 || row >= head_rows_) return {model::Status::Error, "mistral5: no logits for that row"};
+    const bool launched = !logits_valid_;
     ensure_logits();
+    if (launched && core::window_sync::host_sync(stream_) != cudaSuccess)
+        return {model::Status::Error, "mistral5: syncing the logits failed"};
     if (core::device_copy(out, logits_ + (size_t) row * g_.n_vocab, (size_t) g_.n_vocab * 4, cudaMemcpyDeviceToHost) != cudaSuccess)
         return {model::Status::Error, "mistral5: copying the logits failed"};
     return {};
