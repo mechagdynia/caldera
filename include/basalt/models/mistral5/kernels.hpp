@@ -12,6 +12,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <string_view>
 
 namespace basalt::models::mistral5 {
 
@@ -287,10 +288,35 @@ void idx_scores(const float* qf, const float* qw, const int32_t* pos, int rows, 
 /// is selected in two stages over several blocks, with the same result as one block.
 void idx_topk(const float* scores, int64_t ld, const int32_t* pos, int rows, int top_k, int64_t max_keys, int32_t* sel,
               void* scratch, void* stream);
+/// Runtime mode for `BASALT_SDSA_FILTER` in `idx_scores_topk_filtered`:
+/// - unset or `1` (default): `DecodeOnly` (`rows <= kSdsaFilterDecodeMaxRows`, i.e. 8); wide prompt chunks fall back
+///   to dense `idx_scores + idx_topk` to avoid per-layer host sync and wide-path overhead.
+/// - `0`: `Off` (always fall back to dense `idx_scores + idx_topk`).
+/// - `2` or `all`: `All` (enable both decode and wide `rows > 8` filtered paths for profiling/testing).
+constexpr int kSdsaFilterDecodeMaxRows = 8;
+
+enum class SdsaFilterMode : int { Off = 0, DecodeOnly = 1, All = 2 };
+
+inline SdsaFilterMode parse_sdsa_filter_mode(const char* v) {
+    if (!v || !v[0]) return SdsaFilterMode::DecodeOnly;
+    const std::string_view sv(v);
+    if (sv == "0") return SdsaFilterMode::Off;
+    if (sv == "2" || sv == "all") return SdsaFilterMode::All;
+    return SdsaFilterMode::DecodeOnly;
+}
+
+inline bool sdsa_filter_allows_rows(SdsaFilterMode mode, int rows) {
+    if (rows <= 0) return false;
+    if (mode == SdsaFilterMode::Off) return false;
+    if (mode == SdsaFilterMode::DecodeOnly) return rows <= kSdsaFilterDecodeMaxRows;
+    return true;
+}
+
 /// Sampled-threshold filtered indexer selection (HIP wave32): scores a causally-valid sample to obtain an exact
 /// lower bound lb[r], sweeps keys emitting only order_key >= lb[r] into disjoint per-split lanes inside `score_scratch`,
-/// and runs exact 32-bit radix top-k (bit-identical to idx_scores + idx_topk). Returns true if selection completed
-/// without overflow; false -> caller runs dense idx_scores + idx_topk.
+/// and runs exact 32-bit radix top-k (bit-identical to idx_scores + idx_topk). Enabled by default only for decode
+/// batches (`rows <= 8`; set `BASALT_SDSA_FILTER=0` to disable, or `BASALT_SDSA_FILTER=2`/`all` to opt into wide
+/// prompt chunks). Returns true if selection completed without overflow; false -> caller runs dense idx_scores + idx_topk.
 bool idx_scores_topk_filtered(const float* qf, const float* qw, const int32_t* pos, int rows, int heads, int top_k,
                               const SdsaCache& c, int64_t max_keys, float* score_scratch, int64_t score_cap,
                               int32_t* sel, void* stream);

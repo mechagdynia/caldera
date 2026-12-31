@@ -1020,15 +1020,12 @@ bool idx_scores_topk_filtered(const float* qf, const float* qw, const int32_t* p
                               const SdsaCache& c, int64_t max_keys, float* score_scratch, int64_t score_cap,
                               int32_t* sel, void* stream) {
 #if defined(__HIPCC__)
-    static const bool enabled = []() {
-        const char* v = std::getenv("BASALT_SDSA_FILTER");
-        return !v || std::string_view(v) != "0";
-    }();
-    if (!enabled || rows <= 0 || heads != kIdxHeads || top_k != 2048 || max_keys < kFiltMinKeys ||
+    static const SdsaFilterMode mode = parse_sdsa_filter_mode(std::getenv("BASALT_SDSA_FILTER"));
+    if (!sdsa_filter_allows_rows(mode, rows) || heads != kIdxHeads || top_k != 2048 || max_keys < kFiltMinKeys ||
         rows > kFiltMaxRows || !score_scratch || idx_is_gfx103x_device())
         return false;
     const int sample = max_keys >= 196608 ? 24576 : max_keys >= 65536 ? 16384 : 8192;
-    const bool decode = rows <= 8;
+    const bool decode = rows <= kSdsaFilterDecodeMaxRows;
     const int splits = decode ? kFiltDecSplits : kFiltWideSplits;
     if (score_cap <= kFiltHdrU32) return false;
     const int64_t body_floats = score_cap - kFiltHdrU32;

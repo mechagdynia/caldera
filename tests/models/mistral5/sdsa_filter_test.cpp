@@ -1,6 +1,8 @@
 // tests/models/mistral5/sdsa_filter_test.cpp - CPU verification of the exact sampled-threshold filtered SDSA
 // top-k algorithm (lower-bound invariant, >= lb filtering, lower-index tie-break, ascending key_idx output,
-// mixed depths, and overflow-fallback contract).
+// mixed depths, overflow-fallback contract, and BASALT_SDSA_FILTER decode-only/opt-in gating).
+#include "basalt/models/mistral5/kernels.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -133,9 +135,59 @@ void run_case(const char* name, const std::vector<float>& scores, int min_n_in_t
     }
 }
 
+void test_filter_mode_gating() {
+    using basalt::models::mistral5::SdsaFilterMode;
+    using basalt::models::mistral5::parse_sdsa_filter_mode;
+    using basalt::models::mistral5::sdsa_filter_allows_rows;
+
+    auto check = [](bool ok, const char* msg) {
+        if (!ok) {
+            std::fprintf(stderr, "FAIL %s\n", msg);
+            std::exit(1);
+        }
+    };
+
+    // Default (unset / empty / "1" / unrecognized) -> DecodeOnly (rows <= 8).
+    for (const char* v : {(const char*) nullptr, "", "1", "decode"}) {
+        const SdsaFilterMode m = parse_sdsa_filter_mode(v);
+        check(m == SdsaFilterMode::DecodeOnly, "default parses to DecodeOnly");
+        check(!sdsa_filter_allows_rows(m, 0), "DecodeOnly rejects rows=0");
+        check(!sdsa_filter_allows_rows(m, -1), "DecodeOnly rejects rows<0");
+        check(sdsa_filter_allows_rows(m, 1), "DecodeOnly allows rows=1");
+        check(sdsa_filter_allows_rows(m, 4), "DecodeOnly allows rows=4");
+        check(sdsa_filter_allows_rows(m, 8), "DecodeOnly allows rows=8");
+        check(!sdsa_filter_allows_rows(m, 9), "DecodeOnly rejects rows=9");
+        check(!sdsa_filter_allows_rows(m, 32), "DecodeOnly rejects rows=32");
+        check(!sdsa_filter_allows_rows(m, 64), "DecodeOnly rejects rows=64");
+    }
+
+    // "0" -> Off (disabled for all rows).
+    {
+        const SdsaFilterMode m = parse_sdsa_filter_mode("0");
+        check(m == SdsaFilterMode::Off, "0 parses to Off");
+        check(!sdsa_filter_allows_rows(m, 1), "Off rejects rows=1");
+        check(!sdsa_filter_allows_rows(m, 8), "Off rejects rows=8");
+        check(!sdsa_filter_allows_rows(m, 32), "Off rejects rows=32");
+    }
+
+    // "2" or "all" -> All (decode + wide prompt chunks).
+    for (const char* v : {"2", "all"}) {
+        const SdsaFilterMode m = parse_sdsa_filter_mode(v);
+        check(m == SdsaFilterMode::All, "2/all parses to All");
+        check(!sdsa_filter_allows_rows(m, 0), "All rejects rows=0");
+        check(sdsa_filter_allows_rows(m, 1), "All allows rows=1");
+        check(sdsa_filter_allows_rows(m, 8), "All allows rows=8");
+        check(sdsa_filter_allows_rows(m, 9), "All allows rows=9");
+        check(sdsa_filter_allows_rows(m, 32), "All allows rows=32");
+        check(sdsa_filter_allows_rows(m, 64), "All allows rows=64");
+    }
+}
+
 }  // namespace
 
 int main() {
+    test_filter_mode_gating();
+
     constexpr int kTop = 2048, kSample = 8192, kSplits = 8;
     std::mt19937 rng(42);
     std::uniform_real_distribution<float> dist(-10.0f, 10.0f);
@@ -178,6 +230,6 @@ int main() {
         run_case("all_equal_exact", s, 40000, kTop, kSample, kSplits, 6000, false);
     }
 
-    std::printf("sdsa_filter_test: ok (6 cases passed)\n");
+    std::printf("sdsa_filter_test: ok (gating + 6 cases passed)\n");
     return 0;
 }

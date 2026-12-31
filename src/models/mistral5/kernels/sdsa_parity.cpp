@@ -461,6 +461,8 @@ void test_idx_topk_mixed_depth(cudaStream_t st) {
 }
 
 // Exact bit-for-bit parity between filtered idx_scores_topk_filtered and dense idx_scores + idx_topk.
+// Under the default decode-only mode (BASALT_SDSA_FILTER unset or 1), wide cases (rows > 8) fall back to dense;
+// set BASALT_SDSA_FILTER=2 (or all) to exercise the wide filtered cases as well.
 void test_idx_scores_topk_filtered(cudaStream_t st) {
     constexpr int kTop = 2048, kH = 4, kD = kIdxDim;
     const struct {
