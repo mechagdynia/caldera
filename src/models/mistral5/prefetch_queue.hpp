@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <vector>
 
@@ -128,9 +129,9 @@ public:
         const bool ready = bank_ready_for(layer);
         if (ready) {
             const int b = layer & 1;
-            std::copy(staged_mask_[b].begin(), staged_mask_[b].end(), launched_mask_.begin() + (ptrdiff_t) base);
+            std::copy(staged_mask_[b].begin(), staged_mask_[b].end(), launched_mask_.begin() + (std::ptrdiff_t) base);
         } else {
-            std::fill_n(launched_mask_.begin() + (ptrdiff_t) base, n_expert_, (uint8_t) 0);
+            std::fill_n(launched_mask_.begin() + (std::ptrdiff_t) base, n_expert_, (uint8_t) 0);
         }
         return ready;
     }
