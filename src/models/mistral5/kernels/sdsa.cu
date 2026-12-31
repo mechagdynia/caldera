@@ -4,6 +4,7 @@
 #include "basalt/models/mistral5/kernels.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "sdsa_attend.cuh"
+#include "sdsa_attend_gfx12.cuh"
 #include "sdsa_topk.cuh"
 
 #include <cuda_fp8.h>
@@ -850,22 +851,43 @@ void launch_sdsa_attend(const float* q, int64_t ld_q, const int32_t* pos, const 
                                            (((size_t) slice * chunks * kSdsaMaxHeads * sizeof(Part) + 255) & ~(size_t) 255));
     const cudaStream_t st = (cudaStream_t) stream;
     const int64_t cs = kv_stride(c);
+#if defined(__HIPCC__)
+    const bool use_gfx12 = mqa_gfx12_enabled() && gfx12_mqa::device_is_gfx12() && (heads % 16 == 0) &&
+                           (c.fmt == KvFmt::Fp8 || c.fmt == KvFmt::Int8);
+#else
+    const bool use_gfx12 = false;
+#endif
     for (int r0 = 0; r0 < rows; r0 += slice) {
         const int n = std::min(slice, rows - r0);
-        const dim3 agrid((unsigned) chunks, (unsigned) n, (unsigned) h_groups);
-        switch (c.fmt) {
-            case KvFmt::Fp8:
-                bk::launch_pdl(attend_kernel<KvFmt::Fp8>, agrid, dim3(kAttnThreads), 0, st, q, ld_q, pos, sel, heads, top_k,
-                               scale, c.kv, row_kv, cs, chunks, parts, outs, r0);
-                break;
-            case KvFmt::Int8:
-                bk::launch_pdl(attend_kernel<KvFmt::Int8>, agrid, dim3(kAttnThreads), 0, st, q, ld_q, pos, sel, heads, top_k,
-                               scale, c.kv, row_kv, cs, chunks, parts, outs, r0);
-                break;
-            case KvFmt::Bf16:
-                bk::launch_pdl(attend_kernel<KvFmt::Bf16>, agrid, dim3(kAttnThreads), 0, st, q, ld_q, pos, sel, heads, top_k,
-                               scale, c.kv, row_kv, cs, chunks, parts, outs, r0);
-                break;
+        if (use_gfx12) {
+#if defined(__HIPCC__)
+            const dim3 ggrid((unsigned) ((chunks + kGfx12MqaWaves - 1) / kGfx12MqaWaves), (unsigned) n,
+                             (unsigned) h_groups);
+            if (c.fmt == KvFmt::Fp8)
+                bk::launch_pdl(gfx12_mqa::attend_chunk_gfx12_kernel<KvFmt::Fp8>, ggrid, dim3(kGfx12MqaWaves * 32), 0,
+                               st, q, ld_q, pos, sel, heads, top_k, scale, c.kv, row_kv, (size_t) cs, chunks, parts,
+                               outs, r0);
+            else
+                bk::launch_pdl(gfx12_mqa::attend_chunk_gfx12_kernel<KvFmt::Int8>, ggrid, dim3(kGfx12MqaWaves * 32), 0,
+                               st, q, ld_q, pos, sel, heads, top_k, scale, c.kv, row_kv, (size_t) cs, chunks, parts,
+                               outs, r0);
+#endif
+        } else {
+            const dim3 agrid((unsigned) chunks, (unsigned) n, (unsigned) h_groups);
+            switch (c.fmt) {
+                case KvFmt::Fp8:
+                    bk::launch_pdl(attend_kernel<KvFmt::Fp8>, agrid, dim3(kAttnThreads), 0, st, q, ld_q, pos, sel, heads,
+                                   top_k, scale, c.kv, row_kv, cs, chunks, parts, outs, r0);
+                    break;
+                case KvFmt::Int8:
+                    bk::launch_pdl(attend_kernel<KvFmt::Int8>, agrid, dim3(kAttnThreads), 0, st, q, ld_q, pos, sel, heads,
+                                   top_k, scale, c.kv, row_kv, cs, chunks, parts, outs, r0);
+                    break;
+                case KvFmt::Bf16:
+                    bk::launch_pdl(attend_kernel<KvFmt::Bf16>, agrid, dim3(kAttnThreads), 0, st, q, ld_q, pos, sel, heads,
+                                   top_k, scale, c.kv, row_kv, cs, chunks, parts, outs, r0);
+                    break;
+            }
         }
         const dim3 mgrid((unsigned) heads, (unsigned) n);
         bk::launch_pdl(merge_kernel<Q8>, mgrid, dim3(kAttnThreads), 0, st, pos, heads, top_k, chunks, parts, outs, out,
@@ -1112,6 +1134,20 @@ void sdsa_attend_rows(const float* q, int64_t ld_q, const int32_t* pos, const in
     if (heads > kSdsaMaxHeads) throw std::runtime_error("mistral5 sdsa_attend_rows: too many heads");
     const cudaStream_t st = (cudaStream_t) stream;
     const int64_t cs = kv_stride(c);
+#if defined(__HIPCC__)
+    if (mqa_gfx12_enabled() && gfx12_mqa::device_is_gfx12() && (heads % 16 == 0) &&
+        (c.fmt == KvFmt::Fp8 || c.fmt == KvFmt::Int8)) {
+        const dim3 ggrid((unsigned) ((rows + kGfx12MqaWaves - 1) / kGfx12MqaWaves), (unsigned) (heads / 16));
+        if (c.fmt == KvFmt::Fp8)
+            gfx12_mqa::attend_rows_gfx12_kernel<KvFmt::Fp8><<<ggrid, kGfx12MqaWaves * 32, 0, st>>>(
+                q, ld_q, pos, sel, rows, heads, top_k, scale, c.kv, (size_t) cs, out);
+        else
+            gfx12_mqa::attend_rows_gfx12_kernel<KvFmt::Int8><<<ggrid, kGfx12MqaWaves * 32, 0, st>>>(
+                q, ld_q, pos, sel, rows, heads, top_k, scale, c.kv, (size_t) cs, out);
+        check("sdsa_attend_rows_gfx12");
+        return;
+    }
+#endif
     const dim3 grid((unsigned) rows, 1, (unsigned) ((heads + kAttnHeads - 1) / kAttnHeads));
     switch (c.fmt) {
         case KvFmt::Fp8:
