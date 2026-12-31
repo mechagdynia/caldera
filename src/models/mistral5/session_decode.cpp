@@ -7,6 +7,7 @@
 #include "basalt/core/window_sync.hpp"
 #include "basalt/kernels/logprobs.hpp"
 #include "models/mistral5/experts.hpp"
+#include "models/mistral5/expert_share.hpp"
 
 #include <algorithm>
 
@@ -100,6 +101,21 @@ Session::ExpertCounts Session::expert_counts() const {
 std::vector<Session::CardExperts> Session::experts_by_card() const {
     core::ExpertTier* const t = m_.tier();
     return core::tier_cards({&t, 1});
+}
+
+double Session::off_card_expert_share() const {
+    const core::ExpertTier* const t = m_.tier();
+    const int64_t layers = (int64_t) m_.pack().experts.size();
+    const int64_t experts = m_.geo().n_expert;
+    if (t == nullptr || layers <= 0 || experts <= 0) return 0.0;
+
+    int64_t gpu_resident = 0;
+    for (int l = 0; l < layers; ++l)
+        for (int e = 0; e < experts; ++e) {
+            const core::ExpertTier::Source src = t->locate(l, e);
+            gpu_resident += src.dev != nullptr || src.peer != nullptr;
+        }
+    return mistral5_off_card_expert_share(layers * experts, gpu_resident);
 }
 
 bool Session::expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) {
